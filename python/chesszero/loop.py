@@ -25,6 +25,7 @@ warm-up (``samples_total``, ``train_steps_total`` in each checkpoint's meta.json
 from __future__ import annotations
 
 import dataclasses
+import functools
 import time
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ import yaml
 
 from chesszero.config import Config
 from chesszero.eval.elo import chained_elo, elo_diff
-from chesszero.eval.gating import should_promote
+from chesszero.eval.gating import decide_early, should_promote
 from chesszero.eval.match import MatchResult, play_match
 from chesszero.metrics import MetricLogger, make_logger
 from chesszero.model import build_model
@@ -119,7 +120,11 @@ def run_gating(
         pgn_path=run_dir / "gating" / f"gen_{candidate:05d}.pgn",
         name_a=f"gen {candidate}",
         name_b=f"gen {best}",
+        round_games=cfg.gating.round_games,
+        decide=functools.partial(decide_early, cfg.gating),
     )
+    if result.decided_early is not None:
+        return result.decided_early, result
     promoted = should_promote(cfg.gating, result.wins, result.draws, result.losses)
     return promoted, result
 
@@ -161,8 +166,28 @@ def run_stage(
     device = torch.device(cfg.run.device)
 
     if stage == "selfplay":
-        model = load_checkpoint(run_dir, best, device=device).model
+        ckpt = load_checkpoint(run_dir, best, device=device)
+        model = ckpt.model
         threshold = state.get("resign_threshold", cfg.selfplay.resign.threshold)
+        # Games before this generation (newest checkpoint's count) give a monotonic
+        # x-axis for live progress across generations and restarts.
+        newest = load_metas(run_dir).get(gen, {})
+        games_before = int(newest.get("games_total", 0))
+
+        def live(stats: SelfPlayStats) -> None:
+            step = games_before + stats.games
+            g = max(stats.games, 1)
+            logger.scalar("live/generation", gen, step)
+            logger.scalar("live/games_this_generation", stats.games, step)
+            logger.scalar(
+                "live/evals_per_second", stats.positions_evaluated / max(stats.seconds, 1e-9), step
+            )
+            # Over the last progress interval: the current rate, not the average since
+            # the generation began (which starts near zero while no game has finished).
+            logger.scalar("live/games_per_hour", stats.recent_games_per_hour, step)
+            logger.scalar("live/avg_plies", stats.plies / g, step)
+            logger.scalar("live/draw_rate", stats.results["1/2-1/2"] / g, step)
+
         stats = run_selfplay_generation(
             cfg,
             gen,
@@ -170,7 +195,10 @@ def run_stage(
             run_dir / "selfplay",
             should_stop=lambda: _pause_requested(run_dir),
             resign_threshold=threshold,
+            on_progress=live,
+            session=cache.get("selfplay"),
         )
+        cache["selfplay"] = stats.session  # keeps games in progress for the next generation
         if stats.stopped:
             return state, True
         new_threshold = adjust_resign_threshold(
@@ -219,6 +247,8 @@ def run_stage(
         gating: dict[str, Any] = {"opponent": best, "promoted": promoted}
         if match is not None:
             gating |= {"w": match.wins, "d": match.draws, "l": match.losses, "score": match.score}
+            if match.decided_early is not None:
+                gating["stopped_early_after"] = match.games
             logger.scalar("gating/score", match.score, candidate)
             logger.scalar("gating/elo", elo_diff(match.score), candidate)
             print(

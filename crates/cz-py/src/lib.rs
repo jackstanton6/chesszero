@@ -180,6 +180,11 @@ impl PySelfPlayManager {
             .collect()
     }
 
+    /// Change resignation settings between generations (from the next move on).
+    fn set_resign(&mut self, enabled: bool, threshold: f32) {
+        self.inner.set_resign(enabled, threshold);
+    }
+
     /// `(game_index, white_to_move_at_root)` for each position of the current batch.
     /// In a match the player to move at a game's root owns that whole search.
     fn batch_roots(&self) -> Vec<(u64, bool)> {

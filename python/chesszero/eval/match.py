@@ -16,6 +16,7 @@ leaf of it. Per-manager game indices are offset so they stay unique (and keep pa
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,9 @@ class MatchResult:
     pgn_path: Path | None = None
     white_wins: int = 0
     black_wins: int = 0
+    rounds: int = 0
+    # Set when a round-based match stopped early: the verdict decide() returned.
+    decided_early: bool | None = None
 
     @property
     def games(self) -> int:
@@ -66,46 +70,28 @@ class _SplitPending:
         return policy, wdl
 
 
-def play_match(
-    model_a: ChessNet,
-    model_b: ChessNet,
+def _play_round(
+    net_a: InferenceNet,
+    net_b: InferenceNet,
     games: int,
     sims: int,
     seed: int,
+    index_offset: int,
     *,
-    device: torch.device | str = "cpu",
-    dtype: torch.dtype | None = torch.bfloat16,
-    compile: bool = False,
-    opening_plies: int = 8,
-    max_plies: int = 450,
-    concurrency: int = 2048,
-    search: dict[str, Any] | None = None,
-    pgn_path: Path | None = None,
-    name_a: str = "A",
-    name_b: str = "B",
-) -> MatchResult:
-    """Play ``games`` games between two models (rounded up to a multiple of 4: pairs of
-    colour-swapped games, split over the pipelined managers). Result is A's view.
-
-    ``search`` holds extra ``SearchConfig`` settings (e.g. ``cpuct_init``); Dirichlet
-    noise is always off. ``dtype``/``compile`` configure the inference copies (see
-    ``chesszero.inference``).
-    """
-    step = 2 * PIPELINE_DEPTH
-    games = -(-games // step) * step
+    opening_plies: int,
+    max_plies: int,
+    in_flight: int,
+    target_batch: int,
+    search: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """``games`` (a multiple of 4) games on fresh managers; returns the finished games
+    with ``game_index`` made unique (``index_offset`` + per-manager offset, parity kept:
+    A is white in even games)."""
     per_manager = games // PIPELINE_DEPTH
-    in_flight = min(per_manager, -(-concurrency // PIPELINE_DEPTH))
-    # No new games start in a match, so as games finish the batches would shrink and the
-    # last long games would crawl along in lock-step. target_batch makes each search
-    # contribute several leaves instead (up to max_leaves_per_tree).
-    target_batch = -(-concurrency // PIPELINE_DEPTH)
-    max_batch = target_batch + in_flight
-    net_a = InferenceNet(model_a, device, dtype, max_batch=max_batch, compile=compile)
-    net_b = InferenceNet(model_b, device, dtype, max_batch=max_batch, compile=compile)
     managers = [
         _core.SelfPlayManager(
             (seed + 7919 * j) % 2**63,
-            concurrent_games=in_flight,
+            concurrent_games=min(in_flight, per_manager),
             sims_full=sims,
             sims_fast=sims,
             p_full=1.0,
@@ -117,6 +103,7 @@ def play_match(
             target_batch=target_batch,
             max_plies=max_plies,
             resign_enabled=False,
+            tree_reuse=False,  # the subtree after a move was built by the other net
             **{**(search or {}), "dirichlet_epsilon": 0.0},
         )
         for j in range(PIPELINE_DEPTH)
@@ -134,7 +121,7 @@ def play_match(
 
     def collect(mgr: Any) -> bool:
         for g in mgr.drain_finished():
-            g["game_index"] += index_of[id(mgr)] * per_manager  # unique, parity kept
+            g["game_index"] += index_offset + index_of[id(mgr)] * per_manager
             finished.append(g)
         return True
 
@@ -142,22 +129,93 @@ def play_match(
     for mgr in managers:  # the last games end inside the final prepare_batch
         collect(mgr)
     if len(finished) != games:
-        raise RuntimeError(f"match finished {len(finished)} of {games} games")
+        raise RuntimeError(f"match round finished {len(finished)} of {games} games")
+    return finished
+
+
+def play_match(
+    model_a: ChessNet,
+    model_b: ChessNet,
+    games: int,
+    sims: int,
+    seed: int,
+    *,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype | None = torch.bfloat16,
+    compile: bool = False,
+    opening_plies: int = 8,
+    max_plies: int = 450,
+    concurrency: int = 2048,
+    search: dict[str, Any] | None = None,
+    pgn_path: Path | None = None,
+    name_a: str = "A",
+    name_b: str = "B",
+    round_games: int = 0,
+    decide: Callable[[int, int, int], bool | None] | None = None,
+) -> MatchResult:
+    """Play up to ``games`` games between two models (rounded up to a multiple of 4:
+    pairs of colour-swapped games, split over the pipelined managers). Result is A's view.
+
+    With ``round_games`` > 0 the match is played in rounds of that many games, and after
+    each complete round ``decide(wins, draws, losses)`` may end it early by returning
+    True/False (see ``eval.gating.decide_early``). The compiled inference copies are
+    built once and reused by every round.
+
+    ``search`` holds extra ``SearchConfig`` settings (e.g. ``cpuct_init``); Dirichlet
+    noise is always off. ``dtype``/``compile`` configure the inference copies (see
+    ``chesszero.inference``).
+    """
+    step = 2 * PIPELINE_DEPTH
+    games = -(-games // step) * step
+    round_size = games if round_games <= 0 else -(-min(round_games, games) // step) * step
+    in_flight = -(-concurrency // PIPELINE_DEPTH)
+    # No new games start in a match, so as games finish the batches would shrink and the
+    # last long games would crawl along in lock-step. target_batch makes each search
+    # contribute several leaves instead (up to max_leaves_per_tree).
+    target_batch = in_flight
+    max_batch = target_batch + min(in_flight, round_size // PIPELINE_DEPTH)
+    net_a = InferenceNet(model_a, device, dtype, max_batch=max_batch, compile=compile)
+    net_b = InferenceNet(model_b, device, dtype, max_batch=max_batch, compile=compile)
+
     result = MatchResult(0, 0, 0, pgn_path)
+    finished: list[dict[str, Any]] = []
+    played = 0
+    while played < games:
+        size = min(round_size, games - played)
+        round_games_list = _play_round(
+            net_a,
+            net_b,
+            size,
+            sims,
+            (seed + 104_729 * result.rounds) % 2**63,
+            played,
+            opening_plies=opening_plies,
+            max_plies=max_plies,
+            in_flight=in_flight,
+            target_batch=target_batch,
+            search=search,
+        )
+        played += size
+        result.rounds += 1
+        for g in round_games_list:
+            a_white = g["game_index"] % 2 == 0
+            r = g["result_str"]
+            if r == "1/2-1/2":
+                result.draws += 1
+            elif (r == "1-0") == a_white:
+                result.wins += 1
+            else:
+                result.losses += 1
+            result.white_wins += r == "1-0"
+            result.black_wins += r == "0-1"
+        finished.extend(round_games_list)
+        if decide is not None and played < games:
+            verdict = decide(result.wins, result.draws, result.losses)
+            if verdict is not None:
+                result.decided_early = verdict
+                break
 
     finished.sort(key=lambda g: g["game_index"])
-    for g in finished:
-        a_white = g["game_index"] % 2 == 0
-        r = g["result_str"]
-        if r == "1/2-1/2":
-            result.draws += 1
-        elif (r == "1-0") == a_white:
-            result.wins += 1
-        else:
-            result.losses += 1
-        result.white_wins += r == "1-0"
-        result.black_wins += r == "0-1"
-
     if pgn_path is not None:
         pgn_path = Path(pgn_path)
         pgn_path.parent.mkdir(parents=True, exist_ok=True)

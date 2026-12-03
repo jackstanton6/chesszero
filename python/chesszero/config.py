@@ -131,6 +131,10 @@ class GatingCfg:
     sims: int = 400
     regression_floor: float = 0.45  # in "latest" mode, still reject a net scoring below this
     opening_plies: int = 8  # exact random plies before each pair of match games
+    # Play the match in rounds of this many games and stop early once the 99% confidence
+    # interval is clearly above or below the bar (eval.gating.decide_early). 0 = always
+    # play all `games` in one go. Must be a multiple of 4.
+    round_games: int = 100
 
 
 @dataclass

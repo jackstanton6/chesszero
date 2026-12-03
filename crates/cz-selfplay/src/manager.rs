@@ -378,6 +378,13 @@ impl SelfPlayManager {
         &self.config
     }
 
+    /// Change resignation settings between generations (it switches on at a given
+    /// generation and its threshold adapts). Applies from the next move of every game.
+    pub fn set_resign(&mut self, enabled: bool, threshold: f32) {
+        self.config.resign_enabled = enabled;
+        self.config.resign_threshold = threshold;
+    }
+
     /// Collect leaves from every active game (one each, or more with `target_batch`) and
     /// append their compact encodings to `out`
     /// (cleared first). Returns `n`; 0 means every game has finished (only possible with

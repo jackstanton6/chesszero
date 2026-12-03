@@ -46,6 +46,8 @@ class SelfPlayManager:
         """Compact batch (pieces (n, 12), meta (n, 4)): one leaf per active game (more
         with target_batch). n == 0 once a max_games manager has finished every game.
         Runs on all cores with the GIL released."""
+    def set_resign(self, enabled: bool, threshold: float) -> None:
+        """Change resignation settings between generations (from the next move on)."""
     def batch_roots(self) -> list[tuple[int, bool]]:
         """(game_index, white_to_move_at_root) per position of the current batch."""
     def apply_batch(

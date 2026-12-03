@@ -154,7 +154,15 @@ the glue costs a few milliseconds per batch (estimate; measured in Phase 3).
 | multithreaded Rust | `prepare_batch`/`apply_batch` run per game on all cores (rayon), GIL released; per-game RNGs keep runs reproducible | 145k |
 | `torch.compile` | hand-written pre-LN encoder block (same parameter names as `nn.TransformerEncoderLayer`) so the compiler can fuse LayerNorms; batches padded to multiples of 256 | **181–188k** |
 
-GPU utilisation during self-play is now ~90–95%. `selfplay.concurrent_games` is the total
+GPU utilisation during self-play is now ~90–95%.
+
+**Self-play continues across generations** (`selfplay.driver.SelfPlaySession`). Ending each
+generation by discarding the ~`concurrent_games` games still in progress wasted about 20% of
+self-play (on average they are half played; `small-v1` gen 0: ~3 of 17 minutes) and made each
+generation start with no game finishing for minutes. The loop now keeps the managers, the
+compiled inference copy (weights updated in place, no recompiling) and any finished games
+beyond the target from one generation to the next. Games in progress simply continue with
+the new best net, as in KataGo. A restart loses only the games in memory. `selfplay.concurrent_games` is the total
 number of games in flight (split over the two managers); 2048 saturates the GPU for `tiny`.
 Matches add **multi-leaf batching**: no new games start in a match, so as games end the
 batches would shrink and the last long games would crawl along in lock-step. With
@@ -480,6 +488,14 @@ optional experiment.
 |---|---|---|---|
 | `gate` (AlphaGo Zero, **v1 default**) | Promote if the candidate scores ≥ 55% over 400 games at 400 sims | Never regresses; catches bugs | Costs about 10–15% of GPU time; small real gains can be rejected, so progress stalls |
 | `latest` (AlphaZero, Leela) | Always promote unless score < 45% | Faster progress, simpler | Noisy generations can temporarily regress |
+
+**Early stopping (rounds).** The match is played in rounds of `gating.round_games` (100).
+After each *complete* round (inside a round the short, decisive games finish first, so a
+running score would be biased) it stops if the 99% confidence interval of the score is
+entirely above the bar (promote) or entirely below it (reject); otherwise it plays on, up to
+`gating.games`, where the usual rule decides. Close calls are judged exactly as before; only
+lopsided matches get shorter, which is most of them early in a run (`small-v1` gen 1 scored
+80%: decided after 100 of 400 games). Matches never reuse search trees.
 
 Matches: no noise, τ = 0 after exactly `gating.opening_plies` (8) seeded random plies, each
 opening played twice with colours swapped (`SelfPlayManager` in match mode; each batch is split

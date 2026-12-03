@@ -28,7 +28,8 @@ class TensorBoardLogger:
     def __init__(self, log_dir: str | Path) -> None:
         from torch.utils.tensorboard import SummaryWriter  # lazy: torch import is slow
 
-        self._writer = SummaryWriter(log_dir=str(log_dir))
+        # Flush every 15 s (default 120 s) so a long run shows up in TensorBoard promptly.
+        self._writer = SummaryWriter(log_dir=str(log_dir), flush_secs=15)
 
     def scalar(self, name: str, value: float, step: int) -> None:
         self._writer.add_scalar(name, value, step)

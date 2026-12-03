@@ -29,6 +29,7 @@ them. With hundreds of games per generation the effect is small; KataGo-style
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import math
 import os
@@ -243,6 +244,8 @@ class SelfPlayStats:
     results: Counter[str] = field(default_factory=Counter)  # "1-0" / "0-1" / "1/2-1/2"
     terminations: Counter[str] = field(default_factory=Counter)
     stopped: bool = False
+    recent_games_per_hour: float = 0.0  # over the last progress interval
+    session: Any = None  # the SelfPlaySession used (keep it for the next generation)
     fresh_sims: int = 0  # simulations searched afresh (reused visits excluded)
     searches: int = 0
     # Resign-disabled games in which resignation would have triggered, and how many of
@@ -280,6 +283,60 @@ class SelfPlayStats:
         )
 
 
+class SelfPlaySession:
+    """Self-play state that outlives a generation.
+
+    Ending each generation by throwing away the ~``concurrent_games`` games still in
+    progress wasted about 20% of self-play (on average they are half played), and made
+    every generation start with nothing finishing for minutes. A session keeps:
+
+    - the managers, so games in progress simply continue in the next generation with the
+      new best net (KataGo does the same; a game played by two consecutive nets is fine
+      as training data);
+    - finished games beyond this generation's target (``carry``), written first next time;
+    - the compiled inference copy, whose weights are updated in place (no recompiling).
+
+    The loop keeps one per process. A restart starts a fresh session: games in memory
+    are lost, games on disk are not. If the settings it was built for change (model size,
+    simulations, concurrency...), :meth:`compatible` says so and a new one is built.
+    """
+
+    def __init__(self, cfg: Config, model: ChessNet, seed: int) -> None:
+        self.key = self._key(cfg)
+        device = torch.device(cfg.run.device)
+        per_manager = max(1, math.ceil(cfg.selfplay.concurrent_games / PIPELINE_DEPTH))
+        self.net = InferenceNet(
+            model,
+            device,
+            inference_dtype(cfg, device),
+            max_batch=per_manager,
+            compile=cfg.selfplay.compile_inference,
+        )
+        settings = manager_settings(cfg)
+        settings["concurrent_games"] = per_manager
+        self.managers = [
+            _core.SelfPlayManager((seed + 7919 * j) % 2**63, **settings)
+            for j in range(PIPELINE_DEPTH)
+        ]
+        self.carry: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _key(cfg: Config) -> tuple:
+        settings = manager_settings(cfg)
+        for k in ("resign_enabled", "resign_threshold"):  # changed per generation instead
+            settings.pop(k)
+        return (
+            repr(dataclasses.asdict(cfg.model)),
+            repr(sorted(settings.items())),
+            cfg.selfplay.compile_inference,
+            cfg.run.device,
+            cfg.train.precision,
+        )
+
+    def compatible(self, cfg: Config) -> bool:
+        return self._key(cfg) == self.key
+
+
 def run_selfplay_generation(
     cfg: Config,
     generation: int,
@@ -290,13 +347,18 @@ def run_selfplay_generation(
     should_stop: Callable[[], bool] | None = None,
     resign_threshold: float | None = None,
     timings: dict[str, float] | None = None,
+    on_progress: Callable[[SelfPlayStats], None] | None = None,
+    session: SelfPlaySession | None = None,
 ) -> SelfPlayStats:
     """Play ``cfg.selfplay.games_per_generation`` games with ``model`` and write chunks
     to ``out_dir/gen_<generation:05d>/``. Resumable: games already written count.
 
-    ``model`` must already be on ``cfg.run.device``. ``should_stop`` is polled once per
-    batch; when it returns True the finished games are written and the function returns
-    with ``stats.stopped`` set (the generation resumes on the next call).
+    ``model`` must already be on ``cfg.run.device``. Pass the same ``session`` every
+    generation to keep games in progress (see :class:`SelfPlaySession`); without one, a
+    throwaway session is used. ``on_progress(stats)`` is called every
+    ``progress_every_s`` seconds. ``should_stop`` is polled once per batch; when it
+    returns True the finished games are written and the function returns with
+    ``stats.stopped`` set (the generation resumes on the next call).
     """
     gen_dir = Path(out_dir) / f"gen_{generation:05d}"
     done, next_index = count_written_games(gen_dir) if gen_dir.exists() else (0, 0)
@@ -305,54 +367,57 @@ def run_selfplay_generation(
     if done >= target:
         return stats
 
-    device = torch.device(cfg.run.device)
-    per_manager = max(1, math.ceil(cfg.selfplay.concurrent_games / PIPELINE_DEPTH))
-    net = InferenceNet(
-        model,
-        device,
-        inference_dtype(cfg, device),
-        max_batch=per_manager,
-        compile=cfg.selfplay.compile_inference,
-    )
-    settings = manager_settings(cfg)
-    settings["concurrent_games"] = per_manager
-    settings["resign_enabled"] = generation >= cfg.selfplay.resign.enabled_from_generation
-    if resign_threshold is not None:
-        settings["resign_threshold"] = resign_threshold
-    base_seed = selfplay_seed(cfg, generation, done)
-    managers = [
-        _core.SelfPlayManager((base_seed + 7919 * j) % 2**63, **settings)
-        for j in range(PIPELINE_DEPTH)
-    ]
+    if session is None or not session.compatible(cfg):
+        session = SelfPlaySession(cfg, model, selfplay_seed(cfg, generation, done))
+    else:
+        session.net.load_weights(model)
+    resign_on = generation >= cfg.selfplay.resign.enabled_from_generation
+    threshold = cfg.selfplay.resign.threshold if resign_threshold is None else resign_threshold
+    for mgr in session.managers:
+        mgr.set_resign(resign_on, threshold)
+
     sims = f"{cfg.selfplay.sims_full}/{cfg.selfplay.sims_fast}"
     writer = ChunkWriter(gen_dir, generation, next_index, sims)
     start = last_report = time.perf_counter()
+    last_games = 0
 
     def written() -> int:
         return done + writer.games_written + len(writer.pending)
 
+    def take(games: list[dict[str, Any]]) -> None:
+        for game in games:
+            if written() < target:
+                writer.add(game)
+                stats.record(game)
+            else:
+                session.carry.append(game)
+
+    carried, session.carry = session.carry, []
+    take(carried)
+
     def submit(slot: int, _mgr: Any, pieces: np.ndarray, meta: np.ndarray) -> Any:
         stats.positions_evaluated += len(pieces)
-        return net.submit(pieces, meta, slot)
+        return session.net.submit(pieces, meta, slot)
 
     def after_apply(mgr: Any) -> bool:
-        nonlocal last_report
-        for game in mgr.drain_finished():
-            if written() >= target:
-                break
-            writer.add(game)
-            stats.record(game)
+        nonlocal last_report, last_games
+        take(mgr.drain_finished())
         now = time.perf_counter()
         if now - last_report >= progress_every_s:
             stats.seconds = now - start
+            stats.recent_games_per_hour = 3600 * (stats.games - last_games) / (now - last_report)
             print(f"[selfplay gen {generation}] {stats.summary()}", flush=True)
-            last_report = now
+            if on_progress is not None:
+                on_progress(stats)
+            last_report, last_games = now, stats.games
         if should_stop is not None and should_stop():
             stats.stopped = True
             return False
         return written() < target
 
-    pipelined(managers, submit, after_apply, timings)
+    if written() < target:
+        pipelined(session.managers, submit, after_apply, timings)
     writer.flush()
     stats.seconds = time.perf_counter() - start
+    stats.session = session
     return stats

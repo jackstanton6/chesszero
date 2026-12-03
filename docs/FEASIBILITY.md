@@ -100,8 +100,13 @@ sims) costs about 20 min per generation *(est.)*; with multi-leaf match batching
 14M evaluations, **~5 min** at the measured rate. The ladder adds about 15 min per 5
 generations. Self-play stays at ≥ 70% of GPU time.
 
-**Measured per generation, `small` (5,000 games):** self-play ~18–26 min, training ~1 min,
-gating ~5 min: **~25–32 minutes**, so about **9,000–12,000 games per GPU-hour** including all
+**Measured per generation, `small` (5,000 games):** `small-v1` gen 0 took 23.2 min: self-play
+17.2 (steady rate ~20k games/h), training 0.6, gating 5.4, stage switches ~0.6. Since then
+self-play keeps its games in progress across generations (saves the ~3 min of discarded,
+half-played games) and gating stops early when the result is clear (lopsided matches:
+~1.5 min instead of 5.4), so expect **~17–19 min** per generation early in a run and
+~20–22 min once gating results get close *(est. from the gen-0 measurements)*. The earlier
+projection was **~25–32 minutes**, so about **9,000–12,000 games per GPU-hour** including all
 overheads, or **~110–145k games per day** at 50% availability (estimate: 40k).
 
 **Measured (Phase 2, `tiny`, 2000 games/generation):** self-play ~2 min, training ~10 s,

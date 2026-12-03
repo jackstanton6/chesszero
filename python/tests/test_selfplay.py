@@ -134,3 +134,13 @@ def test_inference_net_matches_the_model() -> None:
         ref = model.eval()(torch.from_numpy(unpack_planes(pieces, meta)))
     np.testing.assert_allclose(policy, ref.policy.numpy(), atol=1e-5)
     np.testing.assert_allclose(wdl, ref.wdl.numpy(), atol=1e-5)
+
+
+def test_driver_reports_progress(tmp_path: Path) -> None:
+    from chesszero.selfplay import driver
+
+    seen = []
+    driver.run_selfplay_generation(
+        _cfg(4), 0, _tiny_model(), tmp_path, progress_every_s=0, on_progress=seen.append
+    )
+    assert seen and seen[-1].positions_evaluated > 0

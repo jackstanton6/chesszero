@@ -160,6 +160,16 @@ class InferenceNet:
         event.record()
         return Pending(event, buf["policy"][:n].numpy(), buf["wdl"][:n].numpy(), start)
 
+    @torch.no_grad()
+    def load_weights(self, model: ChessNet) -> None:
+        """Copy ``model``'s weights into this inference copy in place (cast to its dtype).
+
+        Keeps the compiled graph: with ``torch.compile`` the parameters are graph
+        inputs, so new values need no recompilation (a new ``InferenceNet`` per
+        generation would recompile). The architecture must match.
+        """
+        self.net.load_state_dict(model.state_dict())
+
     def evaluate(self, pieces: np.ndarray, meta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Synchronous convenience: returns copies, safe to keep."""
         policy, wdl = self.submit(pieces, meta, 0).wait()
@@ -187,6 +197,11 @@ def pipelined(
     ``after_apply(manager)`` (drain finished games; return False to stop), then prepare
     and submit its next batch. While the CPU does that, the GPU is evaluating the other
     managers' batches. A manager whose ``prepare_batch`` returns no positions is done.
+
+    When ``after_apply`` asks to stop, the batches still in flight are waited for and
+    applied before returning, so every manager is left consistent (no leaves pending)
+    and can be driven again later: self-play keeps its managers, and their games in
+    progress, from one generation to the next.
 
     ``timings``, if given, accumulates wall seconds per phase: ``wait`` (blocked on the
     GPU), ``apply`` and ``prepare`` (Rust), ``submit`` (staging + kernel launches) and
@@ -218,6 +233,7 @@ def pipelined(
                 keep_going = after_apply(mgr)
                 t3 = clock()
                 if not keep_going:
+                    _drain(managers, pending)
                     return
                 pieces, meta = mgr.prepare_batch()
                 t4 = clock()
@@ -235,3 +251,12 @@ def pipelined(
     finally:
         if torch.cuda.is_available():
             torch.cuda.synchronize()  # outstanding batches must not outlive their buffers
+
+
+def _drain(managers: Sequence[Manager], pending: list[Any]) -> None:
+    """Apply every batch still in flight, so no manager is left with pending leaves."""
+    for j, mgr in enumerate(managers):
+        if pending[j] is not None:
+            policy, wdl = pending[j].wait()
+            pending[j] = None
+            mgr.apply_batch(policy, wdl)
