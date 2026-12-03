@@ -215,9 +215,40 @@ pub fn policy_index(pos: &crate::Position, mv: cozy_chess::Move) -> usize {
 ///
 /// Used by both self-play (Python-evaluated batches) and the app (ONNX).
 ///
-/// TODO(phase2)
+/// Illegal moves never enter the softmax, so the network is free to put any logit on
+/// them; only the *relative* logits of legal moves matter. Returns an empty vector if
+/// there are no legal moves.
 pub fn legal_move_priors(pos: &crate::Position, logits: &[f32], softmax_temp: f32) -> Vec<f32> {
-    todo!("phase2: logits -> priors over legal moves")
+    assert_eq!(
+        logits.len(),
+        POLICY_SIZE,
+        "expected one logit per policy entry"
+    );
+    assert!(
+        softmax_temp > 0.0,
+        "policy softmax temperature must be positive"
+    );
+    let mut priors: Vec<f32> = pos
+        .legal_moves()
+        .into_iter()
+        .map(|mv| logits[policy_index(pos, mv)] / softmax_temp)
+        .collect();
+    softmax_in_place(&mut priors);
+    priors
+}
+
+/// Numerically stable softmax: subtracting the max keeps `exp` from overflowing and
+/// does not change the result.
+pub fn softmax_in_place(x: &mut [f32]) {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in x.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    for v in x.iter_mut() {
+        *v /= sum;
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +377,52 @@ mod tests {
             };
             assert_eq!(set(&a), set(&b), "{fen}");
         }
+    }
+
+    #[test]
+    fn phase2_legal_move_priors_ignore_illegal_logits() {
+        let pos = Position::startpos();
+        let moves = pos.legal_moves();
+        let mut logits = vec![0.0f32; POLICY_SIZE];
+        // A huge logit on an illegal move (a1 -> a8 is blocked) must not matter.
+        logits[move_to_index(RelMove {
+            from: 0,
+            to: 56,
+            promo: None,
+        })
+        .unwrap()] = 100.0;
+        let e2e4 = pos.parse_uci("e2e4").unwrap();
+        logits[policy_index(&pos, e2e4)] = 2.0;
+
+        let priors = legal_move_priors(&pos, &logits, 1.0);
+        assert_eq!(priors.len(), moves.len());
+        assert!((priors.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        let i = moves.iter().position(|&m| m == e2e4).unwrap();
+        // e2e4 has logit 2, the other 19 moves 0: p = e^2 / (e^2 + 19).
+        let expected = 2f32.exp() / (2f32.exp() + 19.0);
+        assert!((priors[i] - expected).abs() < 1e-5);
+
+        // A higher softmax temperature flattens the distribution.
+        let flat = legal_move_priors(&pos, &logits, 4.0);
+        assert!(flat[i] < priors[i]);
+    }
+
+    #[test]
+    fn phase2_priors_for_black_use_the_mirrored_frame() {
+        let pos = Position::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+            .unwrap();
+        let e7e5 = pos.parse_uci("e7e5").unwrap();
+        let mut logits = vec![0.0f32; POLICY_SIZE];
+        // In black's mirrored frame e7e5 is "e2e4": squares 12 -> 28.
+        logits[move_to_index(RelMove {
+            from: 12,
+            to: 28,
+            promo: None,
+        })
+        .unwrap()] = 10.0;
+        let priors = legal_move_priors(&pos, &logits, 1.0);
+        let i = pos.legal_moves().iter().position(|&m| m == e7e5).unwrap();
+        assert!(priors[i] > 0.99);
     }
 
     #[test]

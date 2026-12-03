@@ -163,6 +163,70 @@ impl Position {
         self.to_standard(mv).to_string()
     }
 
+    /// Standard Algebraic Notation (`Nf3`, `exd5`, `O-O`, `e8=Q+`, `Qh4#`), as used in PGN.
+    ///
+    /// Disambiguation follows the PGN standard: add the origin file if that is enough to
+    /// tell two same-type pieces apart, else the rank, else both.
+    pub fn to_san(&self, mv: Move) -> String {
+        let board = &self.board;
+        let us = self.side_to_move();
+        let piece = board.piece_on(mv.from).expect("move starts on a piece");
+        let mut san = String::new();
+
+        if piece == Piece::King && board.colored_pieces(us, Piece::Rook).has(mv.to) {
+            san.push_str(if mv.to.file() > mv.from.file() {
+                "O-O"
+            } else {
+                "O-O-O"
+            });
+        } else {
+            let capture = board.colors(!us).has(mv.to)
+                || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
+            if piece == Piece::Pawn {
+                if capture {
+                    san.push_str(&mv.from.file().to_string());
+                }
+            } else {
+                san.push_str(&piece.to_string().to_uppercase());
+                let rivals: Vec<Square> = self
+                    .legal_moves()
+                    .into_iter()
+                    .filter(|m| {
+                        m.to == mv.to && m.from != mv.from && board.piece_on(m.from) == Some(piece)
+                    })
+                    .map(|m| m.from)
+                    .collect();
+                if !rivals.is_empty() {
+                    let file_unique = rivals.iter().all(|s| s.file() != mv.from.file());
+                    let rank_unique = rivals.iter().all(|s| s.rank() != mv.from.rank());
+                    if file_unique {
+                        san.push_str(&mv.from.file().to_string());
+                    } else if rank_unique {
+                        san.push_str(&mv.from.rank().to_string());
+                    } else {
+                        san.push_str(&mv.from.to_string());
+                    }
+                }
+            }
+            if capture {
+                san.push('x');
+            }
+            san.push_str(&mv.to.to_string());
+            if let Some(promo) = mv.promotion {
+                san.push('=');
+                san.push_str(&promo.to_string().to_uppercase());
+            }
+        }
+
+        let mut after = self.clone();
+        after.play(mv).expect("to_san needs a legal move");
+        if !after.board.checkers().is_empty() {
+            let mated = matches!(after.outcome(), Some(Outcome::Decisive { .. }));
+            san.push(if mated { '#' } else { '+' });
+        }
+        san
+    }
+
     /// The same move with castling written as the king's two-square move (`e1g1`)
     /// instead of cozy-chess's king-takes-rook (`e1h1`). Other moves are unchanged.
     pub(crate) fn to_standard(&self, mv: Move) -> Move {
@@ -426,5 +490,45 @@ mod tests {
         assert_eq!(pos.repetitions(), 1);
         play_all(&mut pos, &["e2e4"]);
         assert_eq!(pos.repetitions(), 0);
+    }
+
+    fn san(fen: &str, uci: &str) -> String {
+        let pos = Position::from_fen(fen).unwrap();
+        pos.to_san(pos.parse_uci(uci).unwrap())
+    }
+
+    #[test]
+    fn phase2_san_basics() {
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        assert_eq!(san(start, "e2e4"), "e4");
+        assert_eq!(san(start, "g1f3"), "Nf3");
+        let castles = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
+        assert_eq!(san(castles, "e1g1"), "O-O");
+        assert_eq!(san(castles, "e1c1"), "O-O-O");
+        // Pawn capture, en passant, promotion with check.
+        let caps = "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1";
+        assert_eq!(san(caps, "e5d6"), "exd6");
+        let promo = "8/4P3/8/8/8/8/8/k3K3 w - - 0 1";
+        assert_eq!(san(promo, "e7e8q"), "e8=Q");
+        assert_eq!(san("k7/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7e8q"), "e8=Q+");
+        assert_eq!(san(promo, "e7e8n"), "e8=N");
+    }
+
+    #[test]
+    fn phase2_san_check_mate_and_disambiguation() {
+        // Fool's mate.
+        let fools = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2";
+        assert_eq!(san(fools, "d8h4"), "Qh4#");
+        // Two knights can reach d2: file disambiguates.
+        let knights = "4k3/8/8/8/8/8/8/1N2KN2 w - - 0 1";
+        assert_eq!(san(knights, "b1d2"), "Nbd2");
+        // Two rooks on one file: rank disambiguates.
+        let rooks = "4k3/R7/8/8/8/8/8/R3K3 w - - 0 1";
+        assert_eq!(san(rooks, "a1a4"), "R1a4");
+        // Three queens: neither file nor rank alone is enough.
+        let queens = "8/5k2/8/8/4Q2Q/8/8/K6Q w - - 0 1";
+        assert_eq!(san(queens, "h4e1"), "Qh4e1");
+        // Capture by a piece.
+        assert_eq!(san("4k3/8/8/3p4/8/2N5/8/4K3 w - - 0 1", "c3d5"), "Nxd5");
     }
 }

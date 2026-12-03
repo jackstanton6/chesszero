@@ -18,6 +18,14 @@ pub struct SelfPlayConfig {
     /// Play `0..=random_opening_plies` uniformly random legal moves at the start of each
     /// game for opening diversity (no human opening book: pure zero).
     pub random_opening_plies: u32,
+    /// Lower bound for the random opening plies (matches use min = max, so every game
+    /// starts from a distinct random position).
+    pub random_opening_min_plies: u32,
+    /// Matches: games `2k` and `2k + 1` start from the same random opening (the caller
+    /// swaps colours between them), so neither network benefits from a lucky opening.
+    pub paired_openings: bool,
+    /// Stop starting new games after this many (0 = unlimited, the self-play default).
+    pub max_games: u64,
     /// Adjudicate a draw after this many plies.
     pub max_plies: u32,
     /// Resign when the root expected score `W - L` stays below `resign_threshold` for
@@ -40,6 +48,9 @@ impl Default for SelfPlayConfig {
             temperature: 1.0,
             temperature_plies: 30,
             random_opening_plies: 4,
+            random_opening_min_plies: 0,
+            paired_openings: false,
+            max_games: 0,
             max_plies: 450,
             resign_enabled: false,
             resign_threshold: -0.9,

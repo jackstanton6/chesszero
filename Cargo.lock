@@ -120,18 +120,21 @@ dependencies = [
 name = "cz-py"
 version = "0.1.0"
 dependencies = [
+ "cozy-chess",
  "cz-chess",
  "cz-engine",
  "cz-mcts",
  "cz-selfplay",
  "numpy",
  "pyo3",
+ "rand",
 ]
 
 [[package]]
 name = "cz-selfplay"
 version = "0.1.0"
 dependencies = [
+ "cozy-chess",
  "cz-chess",
  "cz-mcts",
  "rand",

@@ -180,18 +180,18 @@ is about **correctness, not strength**.
 | 2.6 | `chesszero loop` with resume | the generation lifecycle and what state an RL run must keep |
 
 ### Tasks
-- [ ] 2.1 Implement `ChessTransformer` (start with `nn.TransformerEncoderLayer`,
+- [x] 2.1 Implement `ChessTransformer` (start with `nn.TransformerEncoderLayer`,
       `norm_first=True`), then `test_transformer_shapes`. Overfit a single batch of 64
       random targets to near-zero loss (this proves the gradients flow).
-- [ ] 2.2 Optional: add a `Game` impl for tic-tac-toe in Python-callable form (or a small
+- [ ] 2.2 *(Skipped: went straight to chess.)* Optional: add a `Game` impl for tic-tac-toe in Python-callable form (or a small
       pure-Python loop) with a 2-layer MLP; train until it never loses to perfect play.
       Half a weekend, and it de-risks everything after it.
-- [ ] 2.3 Implement `SelfPlayManager::prepare_batch / apply_batch / drain_finished`, Dirichlet
+- [x] 2.3 Implement `SelfPlayManager::prepare_batch / apply_batch / drain_finished`, Dirichlet
       noise, temperature, `legal_move_priors`, `max_plies`, PGN writing, and the Python driver.
-- [ ] 2.4 Implement `unpack_planes` (test it against Rust `write_planes` via `encode_fen`),
+- [x] 2.4 Implement `unpack_planes` (test it against Rust `write_planes` via `encode_fen`),
       `ReplayBuffer`, `chesszero_loss`, `train_generation`, `save/load_checkpoint`.
-- [ ] 2.5 Implement `play_match`; gating with `mode: gate`.
-- [ ] 2.6 Wire up `chesszero loop` with `state.json` and a `PAUSE` file; kill the process in
+- [x] 2.5 Implement `play_match`; gating with `mode: gate`.
+- [x] 2.6 Wire up `chesszero loop` with `state.json` and a `PAUSE` file; kill the process in
       the middle of training and confirm it resumes.
 - [ ] Run `configs/debug.yaml` for a few generations (CPU OK), then `configs/tiny.yaml` on
       the GPU for ~10 generations (one or two evenings of GPU time).

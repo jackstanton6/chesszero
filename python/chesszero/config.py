@@ -53,6 +53,10 @@ class SearchCfg:
     cpuct_init: float = 1.25
     cpuct_base: float = 19652.0
     fpu_reduction: float = 0.3
+    # Root children only. 0 in self-play: with 0.3, a gen-0 net at 200/40 sims played
+    # 26/48 games into threefold repetition; with 0, 14/48 (33 checkmates). See
+    # cz_mcts::SearchConfig::root_fpu_reduction for why.
+    root_fpu_reduction: float = 0.0
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
 
@@ -117,6 +121,7 @@ class GatingCfg:
     threshold: float = 0.55
     sims: int = 400
     regression_floor: float = 0.45  # in "latest" mode, still reject a net scoring below this
+    opening_plies: int = 8  # exact random plies before each pair of match games
 
 
 @dataclass

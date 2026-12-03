@@ -28,8 +28,12 @@ pub struct TrainingSample {
 /// A finished game.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GameRecord {
+    /// 0-based number of this game in the order games were started by its manager.
+    pub game_index: u64,
     /// Moves in standard UCI notation, from the start position.
     pub moves_uci: Vec<String>,
+    /// The same moves in SAN (`Nf3`, `O-O`), for PGN files.
+    pub moves_san: Vec<String>,
     /// How it ended (`Decisive` also covers resignation; see `resigned`).
     pub outcome: Outcome,
     pub resigned: bool,

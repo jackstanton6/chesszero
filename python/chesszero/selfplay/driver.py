@@ -3,12 +3,11 @@
 The whole hot loop is a ping-pong of whole batches (docs/ARCHITECTURE.md, "Self-play
 data flow")::
 
-    mgr = _core.SelfPlayManager(seed, concurrent_games=256, ...)
+    mgr = _core.SelfPlayManager(seed, **manager_settings(cfg))
     while games_written < cfg.selfplay.games_per_generation:
         planes = mgr.prepare_batch()                 # (n, 22, 8, 8) float32, numpy
-        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            out = model(torch.from_numpy(planes).to("cuda", non_blocking=True))
-        mgr.apply_batch(out.policy.float().cpu().numpy(), out.wdl.float().cpu().numpy())
+        policy, wdl = evaluate_batch(model, planes)  # one batched forward pass
+        mgr.apply_batch(policy, wdl)
         for game in mgr.drain_finished():
             writer.add(game)                         # buffers games; writes .npz chunks
 
@@ -20,19 +19,304 @@ the same ``SelfPlayManager`` (see docs/ARCHITECTURE.md, "Design A vs B").
 Phase 3 upgrades: two managers alternating so the CPU prepares batch k+1 while the
 GPU evaluates batch k; pinned host memory; CUDA graphs / torch.compile with a fixed
 batch size (pad the last partial batch).
+
+**A bias to know about:** games still in progress when the target count is reached are
+thrown away. Short games finish first, so every generation slightly over-represents
+them. With hundreds of games per generation the effect is small; KataGo-style
+"continue the leftovers next generation" removes it if it ever matters.
 """
 
 from __future__ import annotations
 
+import datetime as _dt
+import os
+import time
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+import numpy as np
+import torch
+
+from chesszero import _core
 from chesszero.config import Config
+from chesszero.data.format import ChunkArrays, write_chunk
+from chesszero.model.base import ChessNet
+
+GAMES_PER_CHUNK = 64
+"""Games per ``.npz`` chunk (and per PGN file)."""
 
 
-def run_selfplay_generation(cfg: Config, generation: int, model_path: Path, out_dir: Path) -> None:
-    """Play ``cfg.selfplay.games_per_generation`` games with the given network and write
-    chunks to ``out_dir/gen_<generation>/``. Resumable: count existing games first.
+def manager_settings(cfg: Config) -> dict[str, Any]:
+    """Every ``SelfPlayManager`` keyword from the config (self-play + search sections)."""
+    sp, s = cfg.selfplay, cfg.search
+    return {
+        "concurrent_games": sp.concurrent_games,
+        "sims_full": sp.sims_full,
+        "sims_fast": sp.sims_fast,
+        "p_full": sp.p_full,
+        "temperature": sp.temperature,
+        "temperature_plies": sp.temperature_plies,
+        "random_opening_plies": sp.random_opening_plies,
+        "max_plies": sp.max_plies,
+        "policy_softmax_temp": sp.policy_softmax_temp,
+        "resign_enabled": False,  # switched on per generation by run_selfplay_generation
+        "resign_threshold": sp.resign.threshold,
+        "resign_disabled_fraction": sp.resign.disabled_fraction,
+        "cpuct_init": s.cpuct_init,
+        "cpuct_base": s.cpuct_base,
+        "fpu_reduction": s.fpu_reduction,
+        "root_fpu_reduction": s.root_fpu_reduction,
+        "dirichlet_alpha": s.dirichlet_alpha,
+        "dirichlet_epsilon": s.dirichlet_epsilon,
+    }
 
-    TODO(phase2)
+
+def selfplay_seed(cfg: Config, generation: int, games_done: int) -> int:
+    """Seed derived from the run seed, the generation and how many games already exist,
+    so a resumed generation does not replay the games it already wrote."""
+    return (cfg.run.seed * 1_000_003 + generation * 10_007 + games_done) % 2**63
+
+
+def autocast_dtype(cfg: Config, device: torch.device) -> torch.dtype | None:
+    """bf16/fp16 autocast on CUDA as configured; plain fp32 on CPU."""
+    if device.type != "cuda":
+        return None
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}.get(cfg.train.precision)
+
+
+@torch.inference_mode()
+def evaluate_batch(
+    model: ChessNet,
+    planes: np.ndarray,
+    device: torch.device,
+    amp_dtype: torch.dtype | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """One forward pass: planes (n, 22, 8, 8) -> (policy (n, 1858), wdl (n, 3)) float32."""
+    x = torch.from_numpy(planes).to(device, non_blocking=True)
+    with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+        out = model(x)
+    return (
+        out.policy.float().cpu().numpy(),
+        out.wdl.float().cpu().numpy(),
+    )
+
+
+# --------------------------------------------------------------------------- output
+
+
+def games_to_chunk(games: list[dict[str, Any]]) -> ChunkArrays:
+    """Concatenate the per-game arrays from ``drain_finished`` into one chunk."""
+    offsets = [np.zeros(1, dtype=np.uint32)]
+    base = 0
+    for g in games:
+        offsets.append(g["policy_offsets"][1:].astype(np.uint32) + base)
+        base += int(g["policy_offsets"][-1])
+
+    def cat(name: str, dtype: type) -> np.ndarray:
+        return np.concatenate([g[name] for g in games]).astype(dtype)
+
+    return ChunkArrays(
+        pieces=cat("pieces", np.uint64).reshape(-1, 12),
+        meta=cat("meta", np.uint8).reshape(-1, 4),
+        policy_offsets=np.concatenate(offsets),
+        policy_index=cat("policy_index", np.uint16),
+        policy_prob=cat("policy_prob", np.float16),
+        result=cat("result", np.int8),
+        root_wdl=cat("root_wdl", np.float16).reshape(-1, 3),
+        plies_left=cat("plies_left", np.uint16),
+        game_id=np.concatenate(
+            [np.full(len(g["result"]), i, dtype=np.uint32) for i, g in enumerate(games)]
+        ),
+    )
+
+
+def game_to_pgn(
+    game: dict[str, Any],
+    generation: int,
+    round_no: int,
+    sims: str,
+    *,
+    white: str | None = None,
+    black: str | None = None,
+    event: str = "chesszero self-play",
+) -> str:
+    """One game as PGN text (SAN moves from the start position)."""
+    headers = {
+        "Event": event,
+        "Site": "?",
+        "Date": _dt.date.today().strftime("%Y.%m.%d"),
+        "Round": str(round_no),
+        "White": white or f"chesszero gen {generation}",
+        "Black": black or f"chesszero gen {generation}",
+        "Result": game["result_str"],
+        "Generation": str(generation),
+        "Sims": sims,
+        "Termination": game["termination"],
+        "ResignDisabled": str(game["resign_disabled"]).lower(),
+        "RandomOpeningPlies": str(game["random_opening_plies"]),
+    }
+    if game["would_have_resigned"]:
+        headers["WouldHaveResigned"] = game["would_have_resigned"]
+    tokens = []
+    for i, san in enumerate(game["moves_san"]):
+        if i % 2 == 0:
+            tokens.append(f"{i // 2 + 1}.")
+        tokens.append(san)
+    tokens.append(game["result_str"])
+
+    lines, line = [], ""
+    for t in tokens:
+        if line and len(line) + 1 + len(t) > 79:
+            lines.append(line)
+            line = t
+        else:
+            line = f"{line} {t}" if line else t
+    lines.append(line)
+    head = "\n".join(f'[{k} "{v}"]' for k, v in headers.items())
+    return f"{head}\n\n" + "\n".join(lines) + "\n\n"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def count_written_games(gen_dir: Path) -> tuple[int, int]:
+    """``(games, next_chunk_index)`` for a generation directory.
+
+    A chunk counts only once its ``.npz`` exists; the ``.npz`` is written *after* its
+    PGN, so it is the commit marker. A PGN without its chunk is a crash leftover and is
+    overwritten by the next write.
     """
-    raise NotImplementedError("phase 2: self-play driver")
+    games, next_index = 0, 0
+    for chunk in sorted(gen_dir.glob("chunk_*.npz")):
+        k = int(chunk.stem.split("_")[1])
+        pgn = gen_dir / f"games_{k:06d}.pgn"
+        games += pgn.read_text(encoding="utf-8").count("[Event ")
+        next_index = max(next_index, k + 1)
+    return games, next_index
+
+
+class ChunkWriter:
+    """Buffers finished games; writes ``games_K.pgn`` then ``chunk_K.npz`` per chunk."""
+
+    def __init__(self, gen_dir: Path, generation: int, next_index: int, sims: str) -> None:
+        self.gen_dir = gen_dir
+        self.generation = generation
+        self.index = next_index
+        self.sims = sims
+        self.pending: list[dict[str, Any]] = []
+        self.games_written = 0
+
+    def add(self, game: dict[str, Any]) -> None:
+        self.pending.append(game)
+        if len(self.pending) >= GAMES_PER_CHUNK:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        self.gen_dir.mkdir(parents=True, exist_ok=True)
+        first_round = self.index * GAMES_PER_CHUNK + 1
+        pgn = "".join(
+            game_to_pgn(g, self.generation, first_round + i, self.sims)
+            for i, g in enumerate(self.pending)
+        )
+        _atomic_write_text(self.gen_dir / f"games_{self.index:06d}.pgn", pgn)
+        write_chunk(
+            self.gen_dir / f"chunk_{self.index:06d}.npz",
+            games_to_chunk(self.pending),
+            self.generation,
+        )
+        self.games_written += len(self.pending)
+        self.index += 1
+        self.pending = []
+
+
+# --------------------------------------------------------------------------- driver
+
+
+@dataclass
+class SelfPlayStats:
+    games: int = 0
+    samples: int = 0
+    plies: int = 0
+    positions_evaluated: int = 0
+    seconds: float = 0.0
+    results: Counter[str] = field(default_factory=Counter)  # "1-0" / "0-1" / "1/2-1/2"
+    terminations: Counter[str] = field(default_factory=Counter)
+    stopped: bool = False
+
+    def summary(self) -> str:
+        g = max(self.games, 1)
+        return (
+            f"{self.games} games, {self.samples} samples, "
+            f"avg {self.plies / g:.0f} plies, "
+            f"W/D/L(white) {self.results['1-0']}/{self.results['1/2-1/2']}/{self.results['0-1']}, "
+            f"{self.positions_evaluated / max(self.seconds, 1e-9):.0f} evals/s, "
+            f"{3600 * self.games / max(self.seconds, 1e-9):.0f} games/h"
+        )
+
+
+def run_selfplay_generation(
+    cfg: Config,
+    generation: int,
+    model: ChessNet,
+    out_dir: Path,
+    *,
+    progress_every_s: float = 30.0,
+    should_stop: Callable[[], bool] | None = None,
+) -> SelfPlayStats:
+    """Play ``cfg.selfplay.games_per_generation`` games with ``model`` and write chunks
+    to ``out_dir/gen_<generation:05d>/``. Resumable: games already written count.
+
+    ``model`` must already be on ``cfg.run.device``. ``should_stop`` is polled once per
+    batch; when it returns True the finished games are written and the function returns
+    with ``stats.stopped`` set (the generation resumes on the next call).
+    """
+    gen_dir = Path(out_dir) / f"gen_{generation:05d}"
+    done, next_index = count_written_games(gen_dir) if gen_dir.exists() else (0, 0)
+    target = cfg.selfplay.games_per_generation
+    stats = SelfPlayStats()
+    if done >= target:
+        return stats
+
+    device = torch.device(cfg.run.device)
+    amp = autocast_dtype(cfg, device)
+    settings = manager_settings(cfg)
+    settings["resign_enabled"] = generation >= cfg.selfplay.resign.enabled_from_generation
+    mgr = _core.SelfPlayManager(selfplay_seed(cfg, generation, done), **settings)
+    sims = f"{cfg.selfplay.sims_full}/{cfg.selfplay.sims_fast}"
+    writer = ChunkWriter(gen_dir, generation, next_index, sims)
+
+    model.eval()
+    start = last_report = time.perf_counter()
+    while done + writer.games_written + len(writer.pending) < target:
+        if should_stop is not None and should_stop():
+            stats.stopped = True
+            break
+        planes = mgr.prepare_batch()
+        policy, wdl = evaluate_batch(model, planes, device, amp)
+        mgr.apply_batch(policy, wdl)
+        stats.positions_evaluated += len(planes)
+        for game in mgr.drain_finished():
+            if done + writer.games_written + len(writer.pending) >= target:
+                break
+            writer.add(game)
+            stats.games += 1
+            stats.samples += len(game["result"])
+            stats.plies += len(game["moves_uci"])
+            stats.results[game["result_str"]] += 1
+            stats.terminations[game["termination"]] += 1
+        now = time.perf_counter()
+        if now - last_report >= progress_every_s:
+            stats.seconds = now - start
+            print(f"[selfplay gen {generation}] {stats.summary()}", flush=True)
+            last_report = now
+    writer.flush()
+    stats.seconds = time.perf_counter() - start
+    return stats

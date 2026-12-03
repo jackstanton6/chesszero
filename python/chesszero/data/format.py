@@ -33,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-from chesszero.constants import DATA_FORMAT_VERSION, POLICY_SIZE
+from chesszero.constants import DATA_FORMAT_VERSION, NUM_PLANES, POLICY_SIZE
 
 _DTYPES = {
     "pieces": np.uint64,
@@ -126,9 +126,43 @@ def read_chunk(path: str | Path) -> tuple[ChunkArrays, int]:
 def unpack_planes(pieces: np.ndarray, meta: np.ndarray) -> np.ndarray:
     """Expand compact samples into float32 planes of shape (N, 22, 8, 8).
 
-    Must produce exactly what Rust's ``EncodedPosition::write_planes`` produces.
+    Must produce exactly what Rust's ``EncodedPosition::write_planes`` produces
+    (``tests/test_data_format.py`` checks this against ``_core.encode_fen``).
 
-    TODO(phase2): implement (a vectorised numpy version is fine at first; move it to
-    the GPU with torch bit operations in Phase 3 if profiling says so).
+    Bit ``i`` of a bitboard is square ``i`` (a1 = 0, h8 = 63) and square ``i`` is
+    ``planes[c, i // 8, i % 8]``, so the 64 bits in little-endian order reshape
+    directly into the 8 x 8 grid. (Phase 3: move to the GPU with torch bit ops if
+    profiling says so.)
     """
-    raise NotImplementedError("phase 2: unpack bitboards into planes")
+    n = pieces.shape[0]
+    planes = np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32)
+    # (N, 12) uint64 -> (N, 12, 8) little-endian bytes -> (N, 12, 64) bits, LSB first.
+    as_bytes = np.ascontiguousarray(pieces, dtype="<u8").view(np.uint8).reshape(n, 12, 8)
+    bits = np.unpackbits(as_bytes, axis=2, bitorder="little")
+    planes[:, :12] = bits.reshape(n, 12, 8, 8)
+
+    flags = meta[:, 0]
+    for plane, bit in _FLAG_PLANES:
+        planes[:, plane] = ((flags & bit) != 0)[:, None, None]
+    ep = meta[:, 1].astype(np.int64)
+    has_ep = ep != NO_EP
+    rows = np.nonzero(has_ep)[0]
+    planes[rows, 18, ep[has_ep] // 8, ep[has_ep] % 8] = 1.0
+    planes[:, 19] = (meta[:, 2].astype(np.float32) / 100.0)[:, None, None]
+    planes[:, 21] = 1.0
+    return planes
+
+
+NO_EP = 255
+"""``meta[:, 1]`` value for "no en-passant square" (Rust ``encode::NO_EP``)."""
+
+# (plane, flag bit) pairs, mirroring ``encode::flags`` and ``write_planes`` in Rust.
+_FLAG_PLANES = [
+    (12, 1 << 5),  # REP_1
+    (13, 1 << 6),  # REP_2
+    (14, 1 << 0),  # US_OO
+    (15, 1 << 1),  # US_OOO
+    (16, 1 << 2),  # THEM_OO
+    (17, 1 << 3),  # THEM_OOO
+    (20, 1 << 4),  # BLACK_TO_MOVE
+]

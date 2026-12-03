@@ -9,6 +9,11 @@ pub struct SearchConfig {
     pub cpuct_base: f32,
     /// First-play urgency: unvisited children get `Q = parent_Q - fpu_reduction`.
     pub fpu_reduction: f32,
+    /// FPU reduction used for the root's children only. Self-play sets this to 0: with
+    /// a reduction, an untried root move looks worse than a tried one, so a small search
+    /// piles every visit onto the first move it tried and temperature sampling has only
+    /// one move to choose from. 0 lets the prior and the exploration term spread visits.
+    pub root_fpu_reduction: f32,
     /// Dirichlet noise at the root (self-play only): `P' = (1 - eps) P + eps * Dir(alpha)`.
     pub dirichlet_alpha: f32,
     pub dirichlet_epsilon: f32,
@@ -26,6 +31,7 @@ impl Default for SearchConfig {
             cpuct_init: 1.25,
             cpuct_base: 19_652.0,
             fpu_reduction: 0.3,
+            root_fpu_reduction: 0.3,
             dirichlet_alpha: 0.3,
             dirichlet_epsilon: 0.25,
             virtual_loss: 1,

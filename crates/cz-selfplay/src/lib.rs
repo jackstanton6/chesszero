@@ -16,9 +16,6 @@
 //! the batch is already 256 positions and no two leaves share a tree, so virtual loss
 //! is not needed at all. This is the simplest way to keep a GPU busy.
 
-// TODO(phase2): remove once the stubs below are implemented.
-#![allow(unused_variables)]
-
 pub mod config;
 pub mod manager;
 pub mod record;

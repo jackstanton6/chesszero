@@ -35,10 +35,36 @@ adds position-dependent attention biases cheaply and was one of BT2's main gains
 
 from __future__ import annotations
 
-import torch
+import math
 
+import torch
+from torch import nn
+
+from chesszero import _core
 from chesszero.config import ModelCfg
+from chesszero.constants import NUM_PLANES, POLICY_SIZE
 from chesszero.model.base import ChessNet, NetOutput
+
+VALUE_CHANNELS = 32
+"""Per-square width of the value head before flattening (64 x 32 = 2048)."""
+
+
+def _policy_gather_index() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Index tensors that turn the (64 x 64) attention map into the 1858-entry policy.
+
+    Returns ``(gather, promo_flat, promo_piece)``:
+
+    - ``gather`` (1858,): position of each policy entry in ``cat([qk.flatten(), promo])``,
+      i.e. ``from * 64 + to`` for plain moves and ``4096 + j`` for the j-th under-promotion.
+    - ``promo_flat`` (66,): ``from * 64 + to`` of each under-promotion.
+    - ``promo_piece`` (66,): 0 = knight, 1 = bishop, 2 = rook.
+    """
+    table = torch.from_numpy(_core.policy_table())  # (1858, 3): from, to, promo
+    flat = table[:, 0] * 64 + table[:, 1]
+    is_promo = table[:, 2] >= 0
+    gather = flat.clone()
+    gather[is_promo] = 64 * 64 + torch.arange(int(is_promo.sum()))
+    return gather, flat[is_promo], table[is_promo, 2]
 
 
 class ChessTransformer(ChessNet):
@@ -47,10 +73,90 @@ class ChessTransformer(ChessNet):
     def __init__(self, cfg: ModelCfg) -> None:
         super().__init__()
         self.cfg = cfg
-        # TODO(phase2): build embedding, encoder layers (torch.nn.TransformerEncoderLayer
-        # with norm_first=True and batch_first=True is fine to start), and the heads.
+        d = cfg.d_model
+
+        # 1. Embedding: each square's 22 plane bits -> a d-dim token, plus a learned
+        #    "which square am I" vector. Without the position embedding, attention is
+        #    permutation-invariant and could not tell a1 from h8.
+        self.embed = nn.Linear(NUM_PLANES, d)
+        self.pos = nn.Parameter(torch.randn(64, d) * 0.02)
+
+        # 2. Encoder. Pre-LayerNorm (norm_first) keeps gradients well-behaved without a
+        #    long warm-up; that is why nearly every modern transformer uses it.
+        layer = nn.TransformerEncoderLayer(
+            d_model=d,
+            nhead=cfg.n_heads,
+            dim_feedforward=cfg.ffn_dim,
+            dropout=0.0,  # self-play data is plentiful and non-repeating: no dropout
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(layer, cfg.n_layers, enable_nested_tensor=False)
+        self.final_norm = nn.LayerNorm(d)  # pre-norm stacks need one at the end
+
+        # 3. Attention policy head: logit(from -> to) = q_from . k_to / sqrt(d).
+        self.policy_q = nn.Linear(d, d)
+        self.policy_k = nn.Linear(d, d)
+        # Under-promotions reuse the from->to logit plus a per-piece offset read off the
+        # destination square ("promoting to a knight here is unusually good").
+        self.promo_offset = nn.Linear(d, 3)
+        gather, promo_flat, promo_piece = _policy_gather_index()
+        self.register_buffer("policy_gather", gather, persistent=False)
+        self.register_buffer("promo_flat", promo_flat, persistent=False)
+        self.register_buffer("promo_to", promo_flat % 64, persistent=False)
+        self.register_buffer("promo_piece", promo_piece, persistent=False)
+
+        # 4. Value head: WDL logits. Flattening keeps *where* things are, which a mean-pool
+        #    would throw away.
+        self.value = nn.Sequential(
+            nn.Linear(d, VALUE_CHANNELS),
+            nn.Flatten(1),
+            nn.Linear(64 * VALUE_CHANNELS, cfg.value_hidden),
+            nn.ReLU(),
+            nn.Linear(cfg.value_hidden, 3),
+        )
+
+        # 5. Optional moves-left head (predicted plies to game end, >= 0).
+        self.moves_left = (
+            nn.Sequential(
+                nn.Linear(d, 8),
+                nn.Flatten(1),
+                nn.Linear(64 * 8, cfg.value_hidden),
+                nn.ReLU(),
+                nn.Linear(cfg.value_hidden, 1),
+                nn.Softplus(),
+            )
+            if cfg.moves_left_head
+            else None
+        )
+
+        # 6. Start neutral: zero the last layer of the policy and value heads, so an
+        #    untrained net gives exactly uniform priors and W = D = L. A random init
+        #    instead gives every position a small arbitrary value (about -0.05 here),
+        #    which makes an exact repetition draw (0) look attractive to both sides and
+        #    fills generation 0 with shuffling draws. Gradients still flow: the query
+        #    weights get gradient through the (non-zero) keys, then the keys through q.
+        for layer in (self.policy_q, self.promo_offset, self.value[-1]):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
 
     def forward(self, planes: torch.Tensor) -> NetOutput:
-        # TODO(phase2): planes (B, 22, 8, 8) -> tokens (B, 64, 22) via
-        # planes.flatten(2).transpose(1, 2); then embed, encode, heads.
-        raise NotImplementedError("phase 2: transformer forward pass")
+        b = planes.shape[0]
+        # (B, 22, 8, 8) -> (B, 64, 22): token i is square i (a1 = 0), matching the
+        # policy table's square numbering.
+        tokens = planes.flatten(2).transpose(1, 2)
+        x = self.embed(tokens) + self.pos
+        x = self.final_norm(self.encoder(x))  # (B, 64, d)
+
+        q, k = self.policy_q(x), self.policy_k(x)
+        qk = (q @ k.transpose(1, 2)) / math.sqrt(q.shape[-1])  # (B, from 64, to 64)
+        qk = qk.flatten(1)  # (B, 4096)
+        offsets = self.promo_offset(x)  # (B, 64, 3)
+        promo = qk[:, self.promo_flat] + offsets[:, self.promo_to, self.promo_piece]
+        policy = torch.cat([qk, promo], dim=1)[:, self.policy_gather]
+        assert policy.shape == (b, POLICY_SIZE)
+
+        wdl = self.value(x)
+        ml = self.moves_left(x).squeeze(1) if self.moves_left is not None else None
+        return NetOutput(policy=policy, wdl=wdl, moves_left=ml)

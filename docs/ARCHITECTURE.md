@@ -176,11 +176,16 @@ of wall time in Python glue after the A upgrades. The app needs `OrtBackend` any
 | `legal_moves(fen)` | `-> list[str]` | standard UCI (`e1g1`, `e7e8q`) |
 | `perft(fen, depth)` | `-> int` | |
 | `encode_fen(fen)` | `-> ndarray[float32] (22,8,8)` | the input planes of §6; used to test Python's `unpack_planes` |
+| `policy_table()` | `-> ndarray[int64] (1858,3)` | `from, to, promo` per policy index (promo −1 = none/queen, 0 N, 1 B, 2 R); the attention policy head gathers with it |
+| `encode_fen_compact(fen)` | `-> (ndarray[uint64] (12,), ndarray[uint8] (4,))` | the §13.1 `pieces`/`meta` of one position; `unpack_planes` must reproduce `encode_fen` from it |
+| `fen_after(fen, uci)`, `game_outcome(fen)` | `-> str`, `-> str \| None` | small rules helpers (mate-in-1 suite) |
 | `q_to_centipawns(q)` | `-> int` | same formula as the app |
-| `SelfPlayManager(seed, concurrent_games, sims_full, sims_fast, p_full, max_plies)` | class | Phase 2: accepts the full config as a dict |
-| `.prepare_batch()` | `-> ndarray[float32] (n,22,8,8)` | |
+| `SelfPlayManager(seed, **settings)` | class | any `SelfPlayConfig` / `SearchConfig` field by name; unknown names raise. Match mode: `paired_openings`, `random_opening_min_plies`, `max_games` |
+| `.prepare_batch()` | `-> ndarray[float32] (n,22,8,8)` | one leaf per active game; `n == 0` once a `max_games` manager is done |
+| `.batch_roots()` | `-> list[(game_index, white_to_move)]` | who owns each leaf's search (matches split batches by it) |
 | `.apply_batch(policy_logits, wdl_logits)` | `(n,1858) f32, (n,3) f32` | C-contiguous float32 |
-| `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `outcome`, `resigned`, `resign_disabled`, `would_have_resigned` |
+| `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `moves_san`, `result_str`, `termination`, `resigned`, `resign_disabled`, `would_have_resigned`, `random_opening_plies`, `game_index` |
+| `PositionSearch(fens, sims, **search)` | class | one noise-free search per FEN; `prepare_batch` / `apply_batch` / `results()` (best move, visits, q) |
 
 Rules: no Python call per node; numpy arrays in and out; panics in Rust surface as Python
 exceptions (PyO3 converts them), so a `todo!()` fails loudly instead of corrupting data.
@@ -347,7 +352,18 @@ score(a) = Q(a) + c(N) · P(a) · √N / (1 + n(a))
 c(N)     = ln((1 + N + c_base) / c_base) + c_init        c_base = 19652, c_init = 1.25
 Q(a)     = (W − L) / n(a) over the child's backed-up WDL  ∈ [−1, 1]
 unvisited child: Q = Q(parent) − fpu_reduction (0.3)      "first-play urgency"
+                 at the root: root_fpu_reduction (0 in self-play, configs' default)
 ```
+
+**Why root FPU 0 in self-play (measured in Phase 2).** With a reduction at the root, an untried
+move looks worse than a tried one, so a small search piles its visits onto the first move it
+tries and "sample proportionally to visits" has only one move to choose from. Generation-0
+games then shuffle pieces into threefold repetitions, which teaches the next net that
+everything is a draw. Measured on a fresh `debug`-size net at 200/40 simulations, 48 games:
+root FPU 0.3 gave 26 repetitions / 19 mates; root FPU 0 gave 14 repetitions / 33 mates. (The
+policy and value heads' last layers are also zero-initialised, so an untrained net is
+exactly neutral instead of slightly preferring repetitions; that alone took repetitions from
+28/32 to 17/32.)
 
 **Expansion and backup:** the leaf's position is encoded; the network's logits over legal
 moves are softmaxed (optionally with a policy temperature) into priors `P`; one child is
@@ -425,8 +441,10 @@ optional experiment.
 | `gate` (AlphaGo Zero, **v1 default**) | Promote if the candidate scores ≥ 55% over 400 games at 400 sims | Never regresses; catches bugs | Costs about 10–15% of GPU time; small real gains can be rejected, so progress stalls |
 | `latest` (AlphaZero, Leela) | Always promote unless score < 45% | Faster progress, simpler | Noisy generations can temporarily regress |
 
-Matches: no noise, τ = 0 after 4 seeded random plies, each opening played twice with colours
-swapped. The 55% threshold over 400 games is about 2 standard errors above 50%.
+Matches: no noise, τ = 0 after exactly `gating.opening_plies` (8) seeded random plies, each
+opening played twice with colours swapped (`SelfPlayManager` in match mode; each batch is split
+by `batch_roots()` because the player to move at a game's root owns that whole search). The
+55% threshold over 400 games is about 2 standard errors above 50%.
 
 **Policy:** run Phases 2–3 with `gate` (it is the best bug detector). In Phase 4, if 3
 consecutive candidates are rejected while the ladder shows them not weaker (within error
@@ -469,7 +487,9 @@ Path: `runs/<run>/selfplay/gen_<G:05d>/chunk_<K:06d>.npz`, written atomically by
 | `generation` | uint32 | (1) | generation of the net that played |
 
 Alongside each chunk: `games_<K:06d>.pgn` with headers `[Generation]`, `[Sims]`,
-`[Result]`, `[Termination]` (checkmate / resign / rule / max-plies), `[ResignDisabled]`.
+`[Result]`, `[Termination]` (`checkmate`, `resign`, `stalemate`, `insufficient_material`,
+`fifty_move_rule`, `threefold_repetition`, `max_plies`), `[ResignDisabled]`. Chunks hold
+64 games each; the `.npz` is written after its PGN and marks the chunk as complete.
 
 ### 13.2 Checkpoint
 
@@ -483,9 +503,15 @@ runs/<run>/checkpoints/gen_00042/
                       "samples_total": 6.7e6, "train_steps_total": 26000,
                       "gating": {"opponent": 41, "w": 130, "d": 190, "l": 80, "promoted": true},
                       "created": "2026-12-03T12:00:00Z"}
-  train_state.pt     optimiser + scheduler + RNG + step (only the newest 3 kept)
+  train_state.pt     {"optimizer": AdamW state, "step": int} (only the newest 3 kept)
 runs/<run>/state.json  {"generation": 42, "best_generation": 42, "stage": "selfplay"}
 ```
+
+`meta.json` is written last, so a checkpoint directory without it is incomplete and ignored.
+`state.json` stages: `selfplay` (best net plays `selfplay/gen_G`) → `train` (checkpoint G →
+G + 1 on the window) → `gate` (G + 1 vs best) → next generation. A crash repeats at most the
+current stage (self-play resumes chunk by chunk). The LR schedule is a function of
+`train_steps_total`, so editing `train.lr` in the config and restarting is how LR drops work.
 
 ### 13.3 Run directory
 

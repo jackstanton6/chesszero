@@ -92,7 +92,12 @@ impl<G: Game> Search<G> {
         let explore = self.config.cpuct(parent_n) * (parent_n.max(1) as f32).sqrt();
         // Parent stats are from the view of the player who moved *into* the parent,
         // i.e. the opponent of the player choosing now: flip the sign.
-        let fpu = -p.q().unwrap_or(0.0) - self.config.fpu_reduction;
+        let reduction = if parent == 0 {
+            self.config.root_fpu_reduction
+        } else {
+            self.config.fpu_reduction
+        };
+        let fpu = -p.q().unwrap_or(0.0) - reduction;
 
         let mut best = (f32::NEG_INFINITY, p.first_child);
         for child in self.tree.children(parent) {
@@ -167,10 +172,29 @@ impl<G: Game> Search<G> {
 
     /// Mix Dirichlet noise into the root priors (self-play exploration).
     ///
-    /// TODO(phase2): sample `Gamma(alpha, 1)` per child (`rand_distr::Gamma`) and
-    /// normalise (that *is* a Dirichlet sample), then `P' = (1 - eps) * P + eps * noise`.
+    /// A Dirichlet(alpha) sample is a vector of independent `Gamma(alpha, 1)` draws,
+    /// normalised to sum to 1. With alpha = 0.3 (< 1) most of the mass lands on a few
+    /// random moves, so each search is pushed to look hard at a different couple of
+    /// moves the network currently dismisses.
+    ///
+    /// Call after the root is expanded (it needs children). Does nothing otherwise.
     pub fn add_root_noise(&mut self, rng: &mut impl rand::Rng) {
-        todo!("phase2: Dirichlet noise")
+        use rand_distr::{Distribution, Gamma};
+        let children = self.tree.children(0);
+        if children.is_empty() {
+            return;
+        }
+        let gamma = Gamma::new(self.config.dirichlet_alpha, 1.0).expect("dirichlet_alpha > 0");
+        let noise: Vec<f32> = children.clone().map(|_| gamma.sample(rng)).collect();
+        let sum: f32 = noise.iter().sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            return; // every draw underflowed to 0: vanishingly rare, keep the priors
+        }
+        let eps = self.config.dirichlet_epsilon;
+        for (child, eta) in children.zip(noise) {
+            let p = &mut self.tree.nodes[child as usize].prior;
+            *p = (1.0 - eps) * *p + eps * eta / sum;
+        }
     }
 
     /// Convenience driver for tests and the app: run `n` simulations with an evaluator,
@@ -201,9 +225,51 @@ impl<G: Game> Search<G> {
     /// Choose the move to play. `temperature == 0` -> most visits (ties: higher prior);
     /// otherwise sample with probability proportional to `visits^(1/temperature)`.
     ///
-    /// TODO(phase2)
+    /// Panics if the root has no children (search not run, or a terminal root).
     pub fn choose_move(&self, temperature: f32, rng: &mut impl rand::Rng) -> G::Move {
-        todo!("phase2: temperature-based move choice")
+        let children: Vec<&Node<G::Move>> = self
+            .tree
+            .children(0)
+            .map(|c| &self.tree.nodes[c as usize])
+            .collect();
+        assert!(!children.is_empty(), "choose_move needs an expanded root");
+        let best = || {
+            children
+                .iter()
+                .max_by(|a, b| {
+                    a.visits
+                        .cmp(&b.visits)
+                        .then(a.prior.total_cmp(&b.prior))
+                        // max_by keeps the last of equals; reverse so the first wins
+                        .then(std::cmp::Ordering::Greater)
+                })
+                .expect("non-empty")
+                .mv
+                .expect("child has a move")
+        };
+        if temperature <= 0.0 {
+            return best();
+        }
+        // visits^(1/T), computed relative to the max in log space so it cannot overflow
+        // even at small T.
+        let max = children.iter().map(|c| c.visits).max().unwrap_or(0);
+        if max == 0 {
+            return best();
+        }
+        let inv_t = 1.0 / temperature as f64;
+        let weights: Vec<f64> = children
+            .iter()
+            .map(|c| (c.visits as f64 / max as f64).powf(inv_t))
+            .collect();
+        let total: f64 = weights.iter().sum();
+        let mut x = rng.random::<f64>() * total;
+        for (c, w) in children.iter().zip(&weights) {
+            if x < *w {
+                return c.mv.expect("child has a move");
+            }
+            x -= w;
+        }
+        best() // floating-point leftovers
     }
 
     /// Tree reuse: make the child reached by `mv` the new root and keep its subtree.
@@ -261,6 +327,82 @@ mod tests {
         }
         assert!(search.tree.nodes.iter().all(|n| n.in_flight == 0));
         assert_eq!(search.tree.root().visits, 4);
+    }
+
+    fn expanded_root() -> Search<Endless> {
+        let mut search = Search::new(Endless, SearchConfig::default());
+        let root = search.select_leaf().unwrap();
+        search.apply(&root, &uniform());
+        search
+    }
+
+    fn rng() -> rand::rngs::StdRng {
+        rand::SeedableRng::seed_from_u64(7)
+    }
+
+    #[test]
+    fn phase2_root_noise_keeps_a_distribution_and_changes_it() {
+        let mut search = expanded_root();
+        search.add_root_noise(&mut rng());
+        let priors: Vec<f32> = search
+            .tree
+            .children(0)
+            .map(|c| search.tree.nodes[c as usize].prior)
+            .collect();
+        assert!((priors.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(
+            priors.iter().all(|&p| p >= 0.75 / 3.0 - 1e-6),
+            "eps = 0.25 caps the change"
+        );
+        assert!(priors.iter().any(|&p| (p - 1.0 / 3.0).abs() > 1e-3));
+    }
+
+    #[test]
+    fn phase2_root_noise_before_expansion_is_a_no_op() {
+        let mut search = Search::new(Endless, SearchConfig::default());
+        search.add_root_noise(&mut rng());
+        assert_eq!(search.tree.nodes.len(), 1);
+    }
+
+    /// Root with visit counts (10, 30, 0) for moves (0, 1, 2).
+    fn visited_root() -> Search<Endless> {
+        let mut search = expanded_root();
+        for (child, visits) in search.tree.children(0).zip([10, 30, 0]) {
+            search.tree.nodes[child as usize].visits = visits;
+        }
+        search
+    }
+
+    #[test]
+    fn phase2_zero_temperature_plays_the_most_visited_move() {
+        let search = visited_root();
+        for _ in 0..10 {
+            assert_eq!(search.choose_move(0.0, &mut rng()), 1);
+        }
+    }
+
+    #[test]
+    fn phase2_temperature_one_samples_proportionally_to_visits() {
+        let search = visited_root();
+        let mut r = rng();
+        let mut counts = [0u32; 3];
+        for _ in 0..4000 {
+            counts[search.choose_move(1.0, &mut r) as usize] += 1;
+        }
+        assert_eq!(counts[2], 0, "unvisited moves are never sampled");
+        let frac = counts[1] as f32 / 4000.0;
+        assert!((frac - 0.75).abs() < 0.03, "{counts:?}");
+    }
+
+    #[test]
+    fn phase2_ties_break_towards_the_higher_prior() {
+        let mut search = expanded_root();
+        let ids: Vec<_> = search.tree.children(0).collect();
+        for &c in &ids {
+            search.tree.nodes[c as usize].visits = 5;
+        }
+        search.tree.nodes[ids[2] as usize].prior = 0.9;
+        assert_eq!(search.choose_move(0.0, &mut rng()), 2);
     }
 
     #[test]
