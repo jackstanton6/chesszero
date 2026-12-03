@@ -143,10 +143,24 @@ self-play. That makes this the simplest design that keeps a GPU busy.
 **Overhead budget:** one Python→Rust call per batch, not per node. At around 30 batches/s
 the glue costs a few milliseconds per batch (estimate; measured in Phase 3).
 
-**Phase 3 upgrades (in order of expected value):** (1) two managers that alternate so the
-CPU prepares batch *k+1* while the GPU runs batch *k*; (2) a fixed batch size (pad the last
-batch) for CUDA graphs / `torch.compile`; (3) pinned host memory and `non_blocking` copies;
-(4) release the GIL during Rust work.
+**Throughput techniques (implemented, measured on the RTX 5070 Ti with `tiny`):**
+
+| Step | What | evals/s |
+|---|---|---|
+| baseline | one manager, autocast, float planes, single-threaded Rust | 48k |
+| bf16 inference copy | `chesszero.inference.InferenceNet` casts a copy of the weights to bf16: no per-matmul casts, LayerNorm in bf16, 2× faster forward | |
+| compact inputs | Rust sends 100 B/position (bitboards + flags); planes are expanded on the GPU (`unpack_planes_torch`), 56× less PCIe traffic | |
+| pipelining | two managers alternate (`chesszero.inference.pipelined`): the GPU evaluates one batch while Rust applies/prepares the other; pinned buffers + CUDA events | |
+| multithreaded Rust | `prepare_batch`/`apply_batch` run per game on all cores (rayon), GIL released; per-game RNGs keep runs reproducible | 145k |
+| `torch.compile` | hand-written pre-LN encoder block (same parameter names as `nn.TransformerEncoderLayer`) so the compiler can fuse LayerNorms; batches padded to multiples of 256 | **181–188k** |
+
+GPU utilisation during self-play is now ~90–95%. `selfplay.concurrent_games` is the total
+number of games in flight (split over the two managers); 2048 saturates the GPU for `tiny`.
+Matches add **multi-leaf batching**: no new games start in a match, so as games end the
+batches would shrink and the last long games would crawl along in lock-step. With
+`target_batch`, each search contributes up to `search.max_leaves_per_tree` (8) leaves per
+batch, kept apart by virtual loss (a second pick of the same unexpanded leaf is cancelled,
+not double-counted). A 200-game, 200-simulation gating match went from ~800 s to 150 s.
 
 ### Design B (optional, Phase 3+)
 
@@ -181,11 +195,11 @@ of wall time in Python glue after the A upgrades. The app needs `OrtBackend` any
 | `fen_after(fen, uci)`, `game_outcome(fen)` | `-> str`, `-> str \| None` | small rules helpers (mate-in-1 suite) |
 | `q_to_centipawns(q)` | `-> int` | same formula as the app |
 | `SelfPlayManager(seed, **settings)` | class | any `SelfPlayConfig` / `SearchConfig` field by name; unknown names raise. Match mode: `paired_openings`, `random_opening_min_plies`, `max_games` |
-| `.prepare_batch()` | `-> ndarray[float32] (n,22,8,8)` | one leaf per active game; `n == 0` once a `max_games` manager is done |
+| `.prepare_batch()` | `-> (ndarray[uint64] (n,12), ndarray[uint8] (n,4))` | compact leaves (one per active game, more with `target_batch`); `n == 0` once a `max_games` manager is done; GIL released, all cores |
 | `.batch_roots()` | `-> list[(game_index, white_to_move)]` | who owns each leaf's search (matches split batches by it) |
 | `.apply_batch(policy_logits, wdl_logits)` | `(n,1858) f32, (n,3) f32` | C-contiguous float32 |
 | `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `moves_san`, `result_str`, `termination`, `resigned`, `resign_disabled`, `would_have_resigned`, `random_opening_plies`, `game_index` |
-| `PositionSearch(fens, sims, **search)` | class | one noise-free search per FEN; `prepare_batch` / `apply_batch` / `results()` (best move, visits, q) |
+| `PositionSearch(fens, sims, **search)` | class | one noise-free search per FEN; `prepare_batch` (compact) / `apply_batch` / `results()` (best move, visits, q) |
 
 Rules: no Python call per node; numpy arrays in and out; panics in Rust surface as Python
 exceptions (PyO3 converts them), so a `todo!()` fails loudly instead of corrupting data.

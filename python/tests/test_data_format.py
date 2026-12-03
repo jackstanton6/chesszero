@@ -81,3 +81,18 @@ def test_unpack_planes_matches_rust_write_planes(fen: str) -> None:
     pieces, meta = core.encode_fen_compact(fen)
     planes = unpack_planes(pieces[None], meta[None])[0]
     np.testing.assert_array_equal(planes, core.encode_fen(fen))
+
+
+@pytest.mark.phase(2)
+def test_unpack_planes_torch_matches_numpy() -> None:
+    torch = pytest.importorskip("torch")
+    from chesszero.data.format import unpack_planes_torch
+
+    core = pytest.importorskip("chesszero._core")
+    compact = [core.encode_fen_compact(f) for f in CONSISTENCY_FENS]
+    pieces = np.stack([p for p, _ in compact])
+    meta = np.stack([m for _, m in compact])
+    meta[0, 0] |= (1 << 5) | (1 << 6)  # exercise the repetition planes too
+    expected = unpack_planes(pieces, meta)
+    got = unpack_planes_torch(torch.from_numpy(pieces.view(np.int64)), torch.from_numpy(meta))
+    np.testing.assert_array_equal(got.numpy(), expected)

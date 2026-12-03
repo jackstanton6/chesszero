@@ -10,7 +10,7 @@ model:
   value_hidden: 128
 
 selfplay:
-  concurrent_games: 512
+  concurrent_games: 2048
   sims_full: 400
   sims_fast: 80
   p_full: 0.25

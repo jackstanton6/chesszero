@@ -11,3 +11,4 @@ cozy-chess.workspace = true
 cz-chess.workspace = true
 cz-mcts.workspace = true
 rand.workspace = true
+rayon.workspace = true

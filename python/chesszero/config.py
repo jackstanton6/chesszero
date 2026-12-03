@@ -57,6 +57,9 @@ class SearchCfg:
     # 26/48 games into threefold repetition; with 0, 14/48 (33 checkmates). See
     # cz_mcts::SearchConfig::root_fpu_reduction for why.
     root_fpu_reduction: float = 0.0
+    # Matches only: cap on leaves per search per batch when few games remain (virtual
+    # loss keeps them apart). Self-play always uses one leaf per game.
+    max_leaves_per_tree: int = 8
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
 
@@ -73,7 +76,9 @@ class ResignCfg:
 class SelfPlayCfg:
     """Mirrors cz_selfplay::SelfPlayConfig (plus loop-level settings)."""
 
-    concurrent_games: int = 256
+    # Games in flight in total, split over the pipelined managers (2): each GPU batch
+    # holds concurrent_games / 2 positions. Raise it until the GPU is saturated.
+    concurrent_games: int = 2048
     sims_full: int = 400
     sims_fast: int = 80
     p_full: float = 0.25
@@ -83,6 +88,9 @@ class SelfPlayCfg:
     max_plies: int = 450
     policy_softmax_temp: float = 1.0
     games_per_generation: int = 5000
+    # torch.compile the bf16 inference copy (needs Triton; falls back to eager with a
+    # warning). ~25% faster self-play and matches with the tiny net.
+    compile_inference: bool = True
     resign: ResignCfg = field(default_factory=ResignCfg)
 
 

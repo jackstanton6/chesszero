@@ -25,6 +25,7 @@ warm-up (``samples_total``, ``train_steps_total`` in each checkpoint's meta.json
 from __future__ import annotations
 
 import dataclasses
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ from chesszero.eval.gating import should_promote
 from chesszero.eval.match import MatchResult, play_match
 from chesszero.metrics import MetricLogger, make_logger
 from chesszero.model import build_model
-from chesszero.selfplay.driver import SelfPlayStats, autocast_dtype, run_selfplay_generation
+from chesszero.selfplay.driver import SelfPlayStats, inference_dtype, run_selfplay_generation
 from chesszero.train.checkpoint import (
     load_checkpoint,
     read_state,
@@ -91,7 +92,8 @@ def run_gating(
         sims=cfg.gating.sims,
         seed=cfg.run.seed * 31 + candidate,
         device=device,
-        amp_dtype=autocast_dtype(cfg, device),
+        dtype=inference_dtype(cfg, device),
+        compile=cfg.selfplay.compile_inference,
         opening_plies=cfg.gating.opening_plies,
         max_plies=cfg.selfplay.max_plies,
         concurrency=cfg.selfplay.concurrent_games,
@@ -131,6 +133,13 @@ def run_stage(
     """
     cache = {} if cache is None else cache
     gen, best, stage = state["generation"], state["best_generation"], state["stage"]
+    started = time.perf_counter()
+
+    def took() -> str:
+        seconds = time.perf_counter() - started
+        logger.scalar(f"time/{stage}_seconds", seconds, gen)
+        return f"[{seconds:.0f}s]"
+
     device = torch.device(cfg.run.device)
 
     if stage == "selfplay":
@@ -146,7 +155,7 @@ def run_stage(
             return state, True
         if stats.games:
             _log_selfplay(logger, stats, gen)
-            print(f"[gen {gen}] self-play (net {best}): {stats.summary()}", flush=True)
+            print(f"[gen {gen}] self-play (net {best}): {stats.summary()} {took()}", flush=True)
             print(f"[gen {gen}] terminations: {dict(stats.terminations)}", flush=True)
         state = {**state, "stage": "train"}
 
@@ -158,7 +167,7 @@ def run_stage(
             f"[gen {gen}] trained -> gen {gen + 1}: {result.steps} steps on "
             f"{result.window_samples} samples ({result.new_samples} new); "
             f"policy {m['policy_loss']:.3f} (kl {m['policy_kl']:.3f}), "
-            f"value {m['value_loss']:.3f}, entropy {m['policy_entropy']:.2f}",
+            f"value {m['value_loss']:.3f}, entropy {m['policy_entropy']:.2f} {took()}",
             flush=True,
         )
         state = {**state, "stage": "gate"}
@@ -175,7 +184,7 @@ def run_stage(
                 f"[gen {gen}] gating gen {candidate} vs gen {best}: "
                 f"+{match.wins} ={match.draws} -{match.losses} "
                 f"({100 * match.score:.1f}%, {elo_diff(match.score):+.0f} Elo) -> "
-                f"{'promoted' if promoted else 'rejected'}",
+                f"{'promoted' if promoted else 'rejected'} {took()}",
                 flush=True,
             )
         logger.scalar("gating/promoted", float(promoted), candidate)

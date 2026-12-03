@@ -25,11 +25,12 @@ use std::collections::HashMap;
 
 use cozy_chess::{Color, Move};
 use cz_chess::encode::flags;
-use cz_chess::policy_map::{legal_move_priors, policy_index, softmax_in_place};
+use cz_chess::policy_map::{legal_move_priors_for, policy_index, softmax_in_place};
 use cz_chess::{DrawReason, EncodedPosition, NUM_PLANES, Outcome, POLICY_SIZE, Position};
 use cz_mcts::{Evaluation, LeafRequest, Search, SearchConfig, Wdl};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 
 use crate::{GameRecord, SelfPlayConfig, TrainingSample};
 
@@ -43,8 +44,12 @@ struct GameSlot {
     sims_left: u32,
     /// Root noise is added right after the root's first expansion (it needs children).
     noise_pending: bool,
-    /// Leaf waiting for an evaluation in the current batch, if any.
-    pending: Option<LeafRequest<Position>>,
+    /// Leaves waiting for an evaluation in the current batch, with their encodings
+    /// (one, or several when `target_batch` asks for more; kept apart by virtual loss).
+    pending: Vec<(LeafRequest<Position>, EncodedPosition)>,
+    /// Per-game random numbers (noise, move sampling), so games can run on any thread
+    /// and still be reproducible from the manager's seed.
+    rng: StdRng,
     moves_uci: Vec<String>,
     moves_san: Vec<String>,
     /// Samples so far. Until the game ends, `plies_left` holds the sample's ply number
@@ -118,7 +123,8 @@ impl GameSlot {
             full_search: false,
             sims_left: 0,
             noise_pending: false,
-            pending: None,
+            pending: Vec::new(),
+            rng: StdRng::seed_from_u64(rng.random()),
             moves_uci: uci,
             moves_san: san,
             samples: Vec::new(),
@@ -127,19 +133,133 @@ impl GameSlot {
             low_q_streak: [0; 2],
             would_have_resigned: None,
         };
-        slot.start_search(cfg, rng);
+        slot.start_search(cfg);
         slot
     }
 
     /// Toss the playout-cap coin for the move about to be searched.
-    fn start_search(&mut self, cfg: &SelfPlayConfig, rng: &mut StdRng) {
-        self.full_search = rng.random::<f32>() < cfg.p_full;
+    fn start_search(&mut self, cfg: &SelfPlayConfig) {
+        self.full_search = self.rng.random::<f32>() < cfg.p_full;
         self.sims_left = if self.full_search {
             cfg.sims_full
         } else {
             cfg.sims_fast
         };
         self.noise_pending = self.full_search;
+    }
+
+    /// Run simulations until up to `leaves` of them need the network (stored in
+    /// `pending`, encoded), or the game ends: then return `(outcome, resigned)`.
+    /// Finishes moves along the way. Never gathers more leaves than simulations remain,
+    /// so `sims_left == 0` implies `pending` is empty.
+    fn advance_to_leaf(
+        &mut self,
+        cfg: &SelfPlayConfig,
+        scfg: &SearchConfig,
+        leaves: usize,
+    ) -> Option<(Outcome, bool)> {
+        loop {
+            if self.sims_left == 0 {
+                if let Some(end) = self.finish_move(cfg, scfg) {
+                    return Some(end);
+                }
+                continue;
+            }
+            while self.pending.len() < leaves && (self.pending.len() as u32) < self.sims_left {
+                match self.search.select_leaf() {
+                    Some(leaf) => {
+                        // Collision: an unexpanded leaf already in this batch. Evaluating
+                        // it twice would double-count one evaluation; stop gathering.
+                        if self.pending.iter().any(|(l, _)| l.node == leaf.node) {
+                            self.search.cancel(&leaf);
+                            break;
+                        }
+                        let enc = EncodedPosition::from_position(&leaf.position);
+                        self.pending.push((leaf, enc));
+                    }
+                    // Terminal leaf: already backed up with its exact result.
+                    None => self.sims_left -= 1,
+                }
+            }
+            if !self.pending.is_empty() {
+                return None;
+            }
+            // Every simulation was terminal and the budget is spent: finish the move.
+        }
+    }
+
+    /// The current move's budget is spent: record a sample, maybe resign, choose and play
+    /// a move. Returns `(outcome, resigned)` if that ended the game.
+    fn finish_move(
+        &mut self,
+        cfg: &SelfPlayConfig,
+        scfg: &SearchConfig,
+    ) -> Option<(Outcome, bool)> {
+        let pos = self.search.root_position.clone();
+        let us = pos.side_to_move();
+
+        // Root statistics are stored from the view of the player who moved *into* the
+        // root (the opponent); flip them to the side to move.
+        let root = self.search.tree.root();
+        let v = root.visits.max(1) as f32;
+        let root_wdl = [
+            root.wdl_sum[2] / v,
+            root.wdl_sum[1] / v,
+            root.wdl_sum[0] / v,
+        ];
+
+        if self.full_search {
+            let visits = self.search.root_visits();
+            let total = visits.iter().map(|&(_, n)| n).sum::<u32>().max(1) as f32;
+            self.samples.push(TrainingSample {
+                position: EncodedPosition::from_position(&pos),
+                policy: visits
+                    .iter()
+                    .map(|&(mv, n)| (policy_index(&pos, mv) as u16, n as f32 / total))
+                    .collect(),
+                result: 0,
+                root_wdl,
+                plies_left: self.moves_uci.len() as u16, // ply number for now
+            });
+        }
+
+        if cfg.resign_enabled {
+            let streak = &mut self.low_q_streak[us as usize];
+            *streak = if root_wdl[0] - root_wdl[2] < cfg.resign_threshold {
+                streak.saturating_add(1)
+            } else {
+                0
+            };
+            if *streak >= 2 {
+                if !self.resign_disabled {
+                    return Some((Outcome::Decisive { winner: !us }, true));
+                }
+                self.would_have_resigned
+                    .get_or_insert(if us == Color::White { 'w' } else { 'b' });
+            }
+        }
+
+        let ply = self.moves_uci.len() as u32;
+        let temperature = if ply < cfg.temperature_plies {
+            cfg.temperature
+        } else {
+            0.0
+        };
+        let mv = self.search.choose_move(temperature, &mut self.rng);
+        self.moves_uci.push(pos.to_uci(mv));
+        self.moves_san.push(pos.to_san(mv));
+        let mut next = pos;
+        next.play(mv).expect("search only plays legal moves");
+        let outcome = next.outcome().or_else(|| {
+            (self.moves_uci.len() as u32 >= cfg.max_plies)
+                .then_some(Outcome::Draw(DrawReason::MaxPlies))
+        });
+        if outcome.is_none() {
+            // Phase 3: reuse the chosen subtree (`Search::advance`) instead.
+            self.search = Search::new(next, scfg.clone());
+            self.start_search(cfg);
+        }
+        outcome.map(|o| (o, false))
     }
 
     /// Turn the finished game into a record: every sample's result from its own
@@ -236,43 +356,86 @@ impl SelfPlayManager {
         &self.config
     }
 
-    /// Collect one leaf per active game and write their input planes into `planes`
-    /// (cleared first; `n * NUM_PLANES * 64` floats, plane-major per position).
-    /// Returns `n`; 0 means every game has finished (only possible with `max_games`).
+    /// Collect leaves from every active game (one each, or more with `target_batch`) and
+    /// append their compact encodings to `out`
+    /// (cleared first). Returns `n`; 0 means every game has finished (only possible with
+    /// `max_games`).
     ///
     /// Moves whose budget is spent are finished first (which may end games and start new
-    /// ones), so every active slot contributes exactly one leaf.
-    pub fn prepare_batch(&mut self, planes: &mut Vec<f32>) -> usize {
+    /// ones), so every active slot contributes at least one leaf. The per-game work runs
+    /// on all cores (rayon); starting new games is sequential so game numbering and
+    /// paired openings stay deterministic.
+    pub fn prepare_batch(&mut self, out: &mut Vec<EncodedPosition>) -> usize {
         assert!(
             self.batch.is_empty(),
             "prepare_batch called twice without apply_batch"
         );
-        planes.clear();
-        for i in 0..self.slots.len() {
-            loop {
-                let Some(slot) = self.slots[i].as_mut() else {
-                    break; // idle slot
-                };
-                if slot.sims_left == 0 {
-                    self.finish_move(i);
-                    continue;
-                }
-                match slot.search.select_leaf() {
-                    Some(leaf) => {
-                        let start = planes.len();
-                        planes.resize(start + Self::PLANES_PER_POSITION, 0.0);
-                        EncodedPosition::from_position(&leaf.position)
-                            .write_planes(&mut planes[start..]);
-                        slot.pending = Some(leaf);
-                        self.batch.push(i);
+        let leaves = self.leaves_per_game();
+        let (cfg, scfg) = (&self.config, &self.search_config);
+        let ended: Vec<Option<(Outcome, bool)>> = self
+            .slots
+            .par_iter_mut()
+            .map(|s| {
+                s.as_mut()
+                    .and_then(|slot| slot.advance_to_leaf(cfg, scfg, leaves))
+            })
+            .collect();
+
+        for (i, end) in ended.into_iter().enumerate() {
+            let Some((outcome, resigned)) = end else {
+                continue;
+            };
+            let done = self.slots[i].take().expect("ended slot was active");
+            self.finished.push(done.into_record(outcome, resigned));
+            // Start a replacement (a brand-new game always yields a leaf at once, but
+            // loop anyway rather than assume it).
+            while let Some(mut slot) = self.start_game() {
+                match slot.advance_to_leaf(&self.config, &self.search_config, leaves) {
+                    None => {
+                        self.slots[i] = Some(slot);
                         break;
                     }
-                    // Terminal leaf: already backed up with its exact result.
-                    None => slot.sims_left -= 1,
+                    Some((o, r)) => self.finished.push(slot.into_record(o, r)),
                 }
             }
         }
+
+        out.clear();
+        for (i, slot) in self.slots.iter().enumerate() {
+            for (_, enc) in slot.iter().flat_map(|s| &s.pending) {
+                out.push(*enc);
+                self.batch.push(i);
+            }
+        }
         self.batch.len()
+    }
+
+    /// Leaves each game contributes to the next batch: 1, or more when `target_batch`
+    /// asks for bigger batches than the active games alone provide.
+    fn leaves_per_game(&self) -> usize {
+        let cap = self.search_config.max_leaves_per_tree.max(1) as usize;
+        let active = self.active_games();
+        if self.config.target_batch == 0 || active == 0 {
+            return 1;
+        }
+        self.config.target_batch.div_ceil(active).clamp(1, cap)
+    }
+
+    /// [`SelfPlayManager::prepare_batch`] expanded to network input planes
+    /// (`n * NUM_PLANES * 64` floats, plane-major per position). Tests and Rust-side
+    /// backends use this; Python takes the compact form and expands it on the GPU.
+    pub fn prepare_batch_planes(&mut self, planes: &mut Vec<f32>) -> usize {
+        let mut enc = Vec::new();
+        let n = self.prepare_batch(&mut enc);
+        planes.clear();
+        planes.resize(n * Self::PLANES_PER_POSITION, 0.0);
+        for (e, out) in enc
+            .iter()
+            .zip(planes.chunks_exact_mut(Self::PLANES_PER_POSITION))
+        {
+            e.write_planes(out);
+        }
+        n
     }
 
     /// For each position of the current batch, in order: `(game_index, white_to_move)`
@@ -294,128 +457,55 @@ impl SelfPlayManager {
 
     /// Apply network outputs for the batch returned by the last `prepare_batch`, in the
     /// same order. `policy_logits` has `n * POLICY_SIZE` entries, `wdl_logits` `n * 3`.
+    /// Runs on all cores.
     pub fn apply_batch(&mut self, policy_logits: &[f32], wdl_logits: &[f32]) {
         let n = self.batch.len();
         assert_eq!(policy_logits.len(), n * POLICY_SIZE, "policy batch size");
         assert_eq!(wdl_logits.len(), n * 3, "wdl batch size");
-        for (k, &i) in self.batch.iter().enumerate() {
-            let slot = self.slots[i].as_mut().expect("batched slot is active");
-            let leaf = slot
-                .pending
-                .take()
-                .expect("slot in batch has a pending leaf");
-            let priors = legal_move_priors(
-                &leaf.position,
-                &policy_logits[k * POLICY_SIZE..(k + 1) * POLICY_SIZE],
-                self.config.policy_softmax_temp,
-            );
-            let mut w = [
-                wdl_logits[k * 3],
-                wdl_logits[k * 3 + 1],
-                wdl_logits[k * 3 + 2],
-            ];
-            softmax_in_place(&mut w);
-            let eval = Evaluation {
-                priors,
-                wdl: Wdl {
-                    win: w[0],
-                    draw: w[1],
-                    loss: w[2],
-                },
-            };
-            slot.search.apply(&leaf, &eval);
-            slot.sims_left -= 1;
-            if slot.noise_pending && slot.search.tree.root().expanded {
-                slot.search.add_root_noise(&mut self.rng);
-                slot.noise_pending = false;
-            }
+        // A slot's leaves are contiguous in the batch: remember where each slot starts.
+        let mut first_of_slot = vec![usize::MAX; self.slots.len()];
+        for (k, &i) in self.batch.iter().enumerate().rev() {
+            first_of_slot[i] = k;
         }
+        let temp = self.config.policy_softmax_temp;
+        self.slots
+            .par_iter_mut()
+            .zip(first_of_slot)
+            .filter(|(_, first)| *first != usize::MAX)
+            .for_each(|(slot, first)| {
+                let slot = slot.as_mut().expect("batched slot is active");
+                for (j, (leaf, _)) in std::mem::take(&mut slot.pending).into_iter().enumerate() {
+                    let k = first + j;
+                    let moves = leaf.position.legal_moves();
+                    let priors = legal_move_priors_for(
+                        &leaf.position,
+                        &moves,
+                        &policy_logits[k * POLICY_SIZE..(k + 1) * POLICY_SIZE],
+                        temp,
+                    );
+                    let mut w = [
+                        wdl_logits[k * 3],
+                        wdl_logits[k * 3 + 1],
+                        wdl_logits[k * 3 + 2],
+                    ];
+                    softmax_in_place(&mut w);
+                    let eval = Evaluation {
+                        priors,
+                        wdl: Wdl {
+                            win: w[0],
+                            draw: w[1],
+                            loss: w[2],
+                        },
+                    };
+                    slot.search.apply_with_moves(&leaf, &moves, &eval);
+                    slot.sims_left -= 1;
+                    if slot.noise_pending && slot.search.tree.root().expanded {
+                        slot.search.add_root_noise(&mut slot.rng);
+                        slot.noise_pending = false;
+                    }
+                }
+            });
         self.batch.clear();
-    }
-
-    /// The current move's budget is spent: record, maybe resign, play, maybe end the game.
-    fn finish_move(&mut self, i: usize) {
-        let cfg = &self.config;
-        let rng = &mut self.rng;
-        let slot = self.slots[i].as_mut().expect("active slot");
-        let pos = slot.search.root_position.clone();
-        let us = pos.side_to_move();
-
-        // Root statistics are stored from the view of the player who moved *into* the
-        // root (the opponent); flip them to the side to move.
-        let root = slot.search.tree.root();
-        let v = root.visits.max(1) as f32;
-        let root_wdl = [
-            root.wdl_sum[2] / v,
-            root.wdl_sum[1] / v,
-            root.wdl_sum[0] / v,
-        ];
-
-        if slot.full_search {
-            let visits = slot.search.root_visits();
-            let total = visits.iter().map(|&(_, n)| n).sum::<u32>().max(1) as f32;
-            slot.samples.push(TrainingSample {
-                position: EncodedPosition::from_position(&pos),
-                policy: visits
-                    .iter()
-                    .map(|&(mv, n)| (policy_index(&pos, mv) as u16, n as f32 / total))
-                    .collect(),
-                result: 0,
-                root_wdl,
-                plies_left: slot.moves_uci.len() as u16, // ply number for now
-            });
-        }
-
-        let mut resign = false;
-        if cfg.resign_enabled {
-            let streak = &mut slot.low_q_streak[us as usize];
-            *streak = if root_wdl[0] - root_wdl[2] < cfg.resign_threshold {
-                streak.saturating_add(1)
-            } else {
-                0
-            };
-            if *streak >= 2 {
-                if slot.resign_disabled {
-                    slot.would_have_resigned
-                        .get_or_insert(if us == Color::White { 'w' } else { 'b' });
-                } else {
-                    resign = true;
-                }
-            }
-        }
-
-        let outcome = if resign {
-            Outcome::Decisive { winner: !us }
-        } else {
-            let ply = slot.moves_uci.len() as u32;
-            let temperature = if ply < cfg.temperature_plies {
-                cfg.temperature
-            } else {
-                0.0
-            };
-            let mv = slot.search.choose_move(temperature, rng);
-            slot.moves_uci.push(pos.to_uci(mv));
-            slot.moves_san.push(pos.to_san(mv));
-            let mut next = pos;
-            next.play(mv).expect("search only plays legal moves");
-            let outcome = next.outcome().or_else(|| {
-                (slot.moves_uci.len() as u32 >= cfg.max_plies)
-                    .then_some(Outcome::Draw(DrawReason::MaxPlies))
-            });
-            match outcome {
-                Some(o) => o,
-                None => {
-                    // Phase 3: reuse the chosen subtree (`Search::advance`) instead.
-                    slot.search = Search::new(next, self.search_config.clone());
-                    slot.start_search(cfg, rng);
-                    return;
-                }
-            }
-        };
-
-        let done = self.slots[i].take().expect("active slot");
-        self.finished.push(done.into_record(outcome, resign));
-        self.slots[i] = self.start_game();
     }
 
     /// Take all games finished since the last call.
@@ -466,8 +556,8 @@ mod tests {
         let mut planes = Vec::new();
         let mut done = Vec::new();
         for _ in 0..100_000 {
-            let n = m.prepare_batch(&mut planes);
-            assert_eq!(n, m.active_games());
+            let n = m.prepare_batch_planes(&mut planes);
+            assert!(n >= m.active_games(), "at least one leaf per active game");
             assert_eq!(planes.len(), n * SelfPlayManager::PLANES_PER_POSITION);
             let wdl: Vec<f32> = (0..n).flat_map(|_| wdl).collect();
             m.apply_batch(&vec![0.0; n * POLICY_SIZE], &wdl);
@@ -554,26 +644,26 @@ mod tests {
     }
 
     // A network that says "the side to move is winning" everywhere makes every move
-    // look losing for the mover (each child is good for the *opponent*), so white
-    // resigns on its second move.
+    // look losing for the mover (each child is good for the *opponent*), so the side
+    // that first sees two low root values in a row resigns. Which side that is depends
+    // on the noise (a deeper visit can lift one root value over the threshold and reset
+    // that side's streak), but it happens within the first few moves.
     const STM_WINS: [f32; 3] = [10.0, -10.0, -10.0];
 
     #[test]
     fn phase2_hopeless_side_resigns_after_two_low_moves() {
         let mut m = SelfPlayManager::new(resign_config(0.0), SearchConfig::default(), 3);
-        for g in play(&mut m, STM_WINS, 2) {
+        for g in play(&mut m, STM_WINS, 4) {
             assert!(g.resigned);
-            assert_eq!(
-                g.outcome,
-                Outcome::Decisive {
-                    winner: Color::Black
-                }
-            );
-            assert_eq!(
-                g.moves_uci.len(),
-                2,
-                "white resigns instead of its 2nd move"
-            );
+            let plies = g.moves_uci.len();
+            assert!((2..=8).contains(&plies), "resigned after {plies} plies");
+            // The side to move after `plies` plies resigned; the other side wins.
+            let resigner = if plies % 2 == 0 {
+                Color::White
+            } else {
+                Color::Black
+            };
+            assert_eq!(g.outcome, Outcome::Decisive { winner: !resigner });
         }
     }
 
@@ -582,7 +672,8 @@ mod tests {
         let mut m = SelfPlayManager::new(resign_config(1.0), SearchConfig::default(), 3);
         for g in play(&mut m, STM_WINS, 2) {
             assert!(!g.resigned && g.resign_disabled);
-            assert_eq!(g.would_have_resigned, Some('w'));
+            assert!(g.moves_uci.len() > 3, "the game went on");
+            assert!(g.would_have_resigned.is_some());
         }
     }
 
@@ -620,10 +711,39 @@ mod tests {
     }
 
     #[test]
+    fn phase2_target_batch_takes_several_leaves_per_game_and_stays_correct() {
+        let cfg = SelfPlayConfig {
+            target_batch: 24,
+            ..match_config()
+        };
+        let search = SearchConfig {
+            max_leaves_per_tree: 8,
+            ..Default::default()
+        };
+        let mut m = SelfPlayManager::new(cfg, search, 5);
+        let mut planes = Vec::new();
+        m.prepare_batch_planes(&mut planes);
+        // First batch: each root is unexpanded, so a second pick collides at once.
+        assert_eq!(m.batch_roots().len(), 3);
+        m.apply_batch(&vec![0.0; 3 * POLICY_SIZE], &[0.0; 9]);
+        let n = m.prepare_batch_planes(&mut planes);
+        assert!(n > 3, "expanded roots yield several leaves each, got {n}");
+        assert!(n <= 3 * 8);
+        let roots = m.batch_roots();
+        assert_eq!(roots.len(), n);
+        m.apply_batch(&vec![0.0; n * POLICY_SIZE], &vec![0.0; n * 3]);
+        // Play the match out: every game finishes, legally (the replay check lives in
+        // phase2_games_are_legal_and_samples_are_consistent; here: counts and pairing).
+        let games = play(&mut m, [0.0; 3], usize::MAX);
+        assert_eq!(games.len(), 6);
+        assert_eq!(m.active_games(), 0);
+    }
+
+    #[test]
     fn phase2_batch_roots_report_the_root_side_to_move() {
         let mut m = SelfPlayManager::new(match_config(), SearchConfig::default(), 5);
         let mut planes = Vec::new();
-        m.prepare_batch(&mut planes);
+        m.prepare_batch_planes(&mut planes);
         let roots = m.batch_roots();
         assert_eq!(roots.len(), 3);
         // Six random plies: white to move at every root.

@@ -219,6 +219,16 @@ pub fn policy_index(pos: &crate::Position, mv: cozy_chess::Move) -> usize {
 /// them; only the *relative* logits of legal moves matter. Returns an empty vector if
 /// there are no legal moves.
 pub fn legal_move_priors(pos: &crate::Position, logits: &[f32], softmax_temp: f32) -> Vec<f32> {
+    legal_move_priors_for(pos, &pos.legal_moves(), logits, softmax_temp)
+}
+
+/// [`legal_move_priors`] for an already generated `moves = pos.legal_moves()`.
+pub fn legal_move_priors_for(
+    pos: &crate::Position,
+    moves: &[cozy_chess::Move],
+    logits: &[f32],
+    softmax_temp: f32,
+) -> Vec<f32> {
     assert_eq!(
         logits.len(),
         POLICY_SIZE,
@@ -228,10 +238,10 @@ pub fn legal_move_priors(pos: &crate::Position, logits: &[f32], softmax_temp: f3
         softmax_temp > 0.0,
         "policy softmax temperature must be positive"
     );
-    let mut priors: Vec<f32> = pos
-        .legal_moves()
-        .into_iter()
-        .map(|mv| logits[policy_index(pos, mv)] / softmax_temp)
+    let inv_t = 1.0 / softmax_temp;
+    let mut priors: Vec<f32> = moves
+        .iter()
+        .map(|&mv| logits[policy_index(pos, mv)] * inv_t)
         .collect();
     softmax_in_place(&mut priors);
     priors

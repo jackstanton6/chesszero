@@ -49,7 +49,7 @@ inference of small networks reaches perhaps **15–35%** of that. We assume abou
 
 | Model | Params | FLOPs/eval | Theoretical evals/s at 20 TFLOPS | Realistic evals/s *(est.)* | **Measured (Phase 3)** |
 |---|---|---|---|---|---|
-| tiny transformer | 1.1 M | 0.11 G | ~180k | 30–60k (CPU/MCTS-bound) | _ |
+| tiny transformer | 1.0 M | 0.11 G | ~180k | 30–60k (CPU/MCTS-bound) | **181–188k** (bf16, compiled, pipelined; 48k before) |
 | **small transformer** | 5.7 M | 0.71 G | ~28k | **10–25k** | _ |
 | medium transformer | 15 M | 1.9 G | ~10k | 4–9k | _ |
 | ResNet 10×128 | ~6 M | 0.4 G | ~50k | 15–40k | _ |
@@ -63,7 +63,7 @@ this further and is not counted here.
 
 | Model | Evals/s (mid) | Games/hour | Games / 24 h of self-play | Samples/game | **Measured games/h** |
 |---|---|---|---|---|---|
-| tiny | 45k | ~10,400 | ~250k | ~32 | _ |
+| tiny | 45k | ~10,400 | ~250k | ~32 | **~60k** (early gens: ~80 plies, ~19 samples/game) |
 | **small** | 15k | **~3,500** | **~83k** | ~32 | _ |
 | medium | 6k | ~1,400 | ~33k | ~32 | _ |
 | ResNet 10×128 | 25k | ~5,800 | ~140k | ~32 | _ |
@@ -76,6 +76,11 @@ Training is cheap in comparison: `small` trains at roughly 10–15k samples/s *(
 self-play (~1.3M samples) × reuse 4 takes about 7 minutes of training. Gating (400 games at 400
 sims) costs about 20 min per generation, and the ladder about 15 min per 5 generations.
 Self-play stays at ≥ 80% of GPU time.
+
+**Measured (Phase 2, `tiny`, 2000 games/generation):** self-play ~2 min, training ~10 s,
+gating (200 games at 200 sims) ~2.5 min, so roughly **5 minutes per generation**. Gating is
+now about half of each generation; at Phase 4 scale, `gating.games` / `gating.sims` or the
+`latest` mode are the levers if it dominates.
 
 ## 3. How many games to reach each Elo band?
 

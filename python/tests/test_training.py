@@ -74,8 +74,8 @@ def _write_games(tmp: Path, n_chunks: int, games_per_chunk: int = 3) -> list[Pat
     paths = []
     games: list[dict] = []
     while len(paths) < n_chunks:
-        planes = mgr.prepare_batch()
-        n = len(planes)
+        pieces, _ = mgr.prepare_batch()
+        n = len(pieces)
         mgr.apply_batch(np.zeros((n, POLICY_SIZE), np.float32), np.zeros((n, 3), np.float32))
         games.extend(mgr.drain_finished())
         while len(games) >= games_per_chunk and len(paths) < n_chunks:
@@ -91,7 +91,7 @@ def test_buffer_batches_are_well_formed(tmp_path: Path) -> None:
     buf = ReplayBuffer(WindowCfg(min_samples=0), np.random.default_rng(0))
     assert buf.add_chunks(paths) == len(buf) > 0
     b = buf.sample_batch(64)
-    assert b["planes"].shape == (64, 22, 8, 8)
+    assert b["pieces"].shape == (64, 12) and b["meta"].shape == (64, 4)
     np.testing.assert_allclose(b["policy"].sum(1), 1.0, atol=1e-5)
     assert not (b["policy"] > 0)[~b["legal_mask"]].any(), "probability on an illegal move"
     assert (b["legal_mask"].sum(1) >= 1).all()
@@ -148,10 +148,10 @@ def test_match_plays_paired_games_and_writes_pgn(tmp_path: Path) -> None:
     torch.manual_seed(0)
     a, b = build_model(SMALL), build_model(SMALL)
     pgn = tmp_path / "m.pgn"
-    r = play_match(a, b, games=6, sims=8, seed=1, max_plies=40, concurrency=4, pgn_path=pgn)
-    assert r.games == 6
+    r = play_match(a, b, games=8, sims=8, seed=1, max_plies=40, concurrency=4, pgn_path=pgn)
+    assert r.games == 8
     text = pgn.read_text()
-    assert text.count("[Event ") == 6
+    assert text.count("[Event ") == 8
     assert '[White "A"]' in text and '[White "B"]' in text
 
 

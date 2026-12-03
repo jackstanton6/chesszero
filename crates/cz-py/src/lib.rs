@@ -8,7 +8,7 @@
 //! search tree; it only sees whole batches of planes going out and logits coming back.
 
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray2,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2,
     PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
@@ -81,7 +81,7 @@ fn q_to_centipawns(q: f32) -> i32 {
 #[pyclass(name = "SelfPlayManager", unsendable)]
 struct PySelfPlayManager {
     inner: SelfPlayManager,
-    planes: Vec<f32>,
+    batch: Vec<EncodedPosition>,
 }
 
 #[pymethods]
@@ -112,6 +112,7 @@ impl PySelfPlayManager {
                     "random_opening_min_plies" => cfg.random_opening_min_plies = value.extract()?,
                     "paired_openings" => cfg.paired_openings = value.extract()?,
                     "max_games" => cfg.max_games = value.extract()?,
+                    "target_batch" => cfg.target_batch = value.extract()?,
                     "max_plies" => cfg.max_plies = value.extract()?,
                     "resign_enabled" => cfg.resign_enabled = value.extract()?,
                     "resign_threshold" => cfg.resign_threshold = value.extract()?,
@@ -132,23 +133,24 @@ impl PySelfPlayManager {
         }
         Ok(Self {
             inner: SelfPlayManager::new(cfg, search, seed),
-            planes: Vec::new(),
+            batch: Vec::new(),
         })
     }
 
-    /// Gather leaves; returns float32 planes of shape `(n, 22, 8, 8)`.
-    ///
-    /// TODO(phase3): release the GIL while Rust works, and avoid the copy by reusing a
-    /// preallocated numpy buffer.
-    fn prepare_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray4<f32>>> {
-        let n = self.inner.prepare_batch(&mut self.planes);
-        let flat = std::mem::take(&mut self.planes).into_pyarray(py);
-        flat.reshape([n, NUM_PLANES, 8, 8])
+    /// Gather one leaf per active game; returns the compact batch `(pieces, meta)`:
+    /// `pieces` uint64 `(n, 12)` and `meta` uint8 `(n, 4)`, the same layout as training
+    /// chunks (expand with `chesszero.data.format.unpack_planes_torch` on the GPU).
+    /// Rust runs on all cores with the GIL released.
+    fn prepare_batch<'py>(&mut self, py: Python<'py>) -> PyResult<CompactBatch<'py>> {
+        let (inner, batch) = (&mut self.inner, &mut self.batch);
+        py.detach(|| inner.prepare_batch(batch));
+        compact_arrays(py, &self.batch)
     }
 
     /// Feed back network outputs: `policy_logits (n, 1858)` and `wdl_logits (n, 3)`, float32.
     fn apply_batch(
         &mut self,
+        py: Python<'_>,
         policy_logits: PyReadonlyArray2<'_, f32>,
         wdl_logits: PyReadonlyArray2<'_, f32>,
     ) -> PyResult<()> {
@@ -157,8 +159,9 @@ impl PySelfPlayManager {
                 "expected shapes (n, 1858) and (n, 3)",
             ));
         }
-        self.inner
-            .apply_batch(policy_logits.as_slice()?, wdl_logits.as_slice()?);
+        let (policy, wdl) = (policy_logits.as_slice()?, wdl_logits.as_slice()?);
+        let inner = &mut self.inner;
+        py.detach(|| inner.apply_batch(policy, wdl));
         Ok(())
     }
 
@@ -207,6 +210,7 @@ fn set_search_field(
         "root_fpu_reduction" => search.root_fpu_reduction = value.extract()?,
         "dirichlet_alpha" => search.dirichlet_alpha = value.extract()?,
         "dirichlet_epsilon" => search.dirichlet_epsilon = value.extract()?,
+        "max_leaves_per_tree" => search.max_leaves_per_tree = value.extract()?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -262,24 +266,20 @@ impl PyPositionSearch {
         })
     }
 
-    /// Planes `(n, 22, 8, 8)` for one leaf of every unfinished search; `n == 0` when
-    /// all searches are done.
-    fn prepare_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray4<f32>>> {
+    /// Compact batch `(pieces (n, 12) uint64, meta (n, 4) uint8)` with one leaf of
+    /// every unfinished search; `n == 0` when all searches are done.
+    fn prepare_batch<'py>(&mut self, py: Python<'py>) -> PyResult<CompactBatch<'py>> {
         if !self.batch.is_empty() {
             return Err(PyValueError::new_err(
                 "prepare_batch called twice without apply_batch",
             ));
         }
-        let per = NUM_PLANES * 64;
-        let mut planes = Vec::new();
+        let mut encoded = Vec::new();
         for (i, search) in self.searches.iter_mut().enumerate() {
             while self.sims_done[i] < self.sims {
                 match search.select_leaf() {
                     Some(leaf) => {
-                        let start = planes.len();
-                        planes.resize(start + per, 0.0);
-                        EncodedPosition::from_position(&leaf.position)
-                            .write_planes(&mut planes[start..]);
+                        encoded.push(EncodedPosition::from_position(&leaf.position));
                         self.batch.push((i, leaf));
                         break;
                     }
@@ -287,8 +287,7 @@ impl PyPositionSearch {
                 }
             }
         }
-        let n = self.batch.len();
-        planes.into_pyarray(py).reshape([n, NUM_PLANES, 8, 8])
+        compact_arrays(py, &encoded)
     }
 
     fn apply_batch(
@@ -355,6 +354,23 @@ impl PyPositionSearch {
 
 /// `(pieces, meta)` numpy arrays of one compact position.
 type CompactArrays<'py> = (Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u8>>);
+
+/// `(pieces (n, 12) uint64, meta (n, 4) uint8)` for a batch of compact positions.
+type CompactBatch<'py> = (Bound<'py, PyArray2<u64>>, Bound<'py, PyArray2<u8>>);
+
+fn compact_arrays<'py>(py: Python<'py>, batch: &[EncodedPosition]) -> PyResult<CompactBatch<'py>> {
+    let n = batch.len();
+    let mut pieces = Vec::with_capacity(n * 12);
+    let mut meta = Vec::with_capacity(n * 4);
+    for e in batch {
+        pieces.extend_from_slice(&e.pieces);
+        meta.extend_from_slice(&[e.flags, e.ep_square, e.rule50, 0]);
+    }
+    Ok((
+        pieces.into_pyarray(py).reshape([n, 12])?,
+        meta.into_pyarray(py).reshape([n, 4])?,
+    ))
+}
 
 /// Compact encoding of a FEN position, as stored in training chunks: `(pieces, meta)`
 /// with `pieces` uint64 (12,) and `meta` uint8 (4,) = [flags, ep_square, rule50, 0].

@@ -3,22 +3,23 @@
 The whole hot loop is a ping-pong of whole batches (docs/ARCHITECTURE.md, "Self-play
 data flow")::
 
-    mgr = _core.SelfPlayManager(seed, **manager_settings(cfg))
-    while games_written < cfg.selfplay.games_per_generation:
-        planes = mgr.prepare_batch()                 # (n, 22, 8, 8) float32, numpy
-        policy, wdl = evaluate_batch(model, planes)  # one batched forward pass
-        mgr.apply_batch(policy, wdl)
-        for game in mgr.drain_finished():
-            writer.add(game)                         # buffers games; writes .npz chunks
+    managers = [_core.SelfPlayManager(seed + j, **settings) for j in range(2)]
+    # round-robin (chesszero.inference.pipelined): for each manager in turn
+    policy, wdl = pending[j].wait()          # its last batch, evaluated on the GPU
+    mgr.apply_batch(policy, wdl)             # Rust, all cores, GIL released
+    for game in mgr.drain_finished():
+        writer.add(game)                     # buffers games; writes .npz chunks
+    pieces, meta = mgr.prepare_batch()       # Rust: next leaves, compact (100 B each)
+    pending[j] = net.submit(pieces, meta, j) # async: GPU works while the CPU goes on
 
 Why this design first: a single copy of the model (no export step per generation),
 everything debuggable from Python, and Python overhead is one call per few hundred
 positions. Design B (Rust runs ONNX itself) is an optional Phase 3 optimisation behind
 the same ``SelfPlayManager`` (see docs/ARCHITECTURE.md, "Design A vs B").
 
-Phase 3 upgrades: two managers alternating so the CPU prepares batch k+1 while the
-GPU evaluates batch k; pinned host memory; CUDA graphs / torch.compile with a fixed
-batch size (pad the last partial batch).
+Two managers alternate so the CPU prepares batch k+1 while the GPU evaluates batch k
+(the GPU queue never runs dry as long as Rust is faster than the network). Further
+options: CUDA graphs / torch.compile with a fixed batch size (pad the last batch).
 
 **A bias to know about:** games still in progress when the target count is reached are
 thrown away. Short games finish first, so every generation slightly over-represents
@@ -29,6 +30,7 @@ them. With hundreds of games per generation the effect is small; KataGo-style
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import os
 import time
 from collections import Counter
@@ -43,6 +45,7 @@ import torch
 from chesszero import _core
 from chesszero.config import Config
 from chesszero.data.format import ChunkArrays, write_chunk
+from chesszero.inference import PIPELINE_DEPTH, InferenceNet, pipelined
 from chesszero.model.base import ChessNet
 
 GAMES_PER_CHUNK = 64
@@ -87,21 +90,10 @@ def autocast_dtype(cfg: Config, device: torch.device) -> torch.dtype | None:
     return {"bf16": torch.bfloat16, "fp16": torch.float16}.get(cfg.train.precision)
 
 
-@torch.inference_mode()
-def evaluate_batch(
-    model: ChessNet,
-    planes: np.ndarray,
-    device: torch.device,
-    amp_dtype: torch.dtype | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """One forward pass: planes (n, 22, 8, 8) -> (policy (n, 1858), wdl (n, 3)) float32."""
-    x = torch.from_numpy(planes).to(device, non_blocking=True)
-    with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        out = model(x)
-    return (
-        out.policy.float().cpu().numpy(),
-        out.wdl.float().cpu().numpy(),
-    )
+def inference_dtype(cfg: Config, device: torch.device) -> torch.dtype | None:
+    """Weight dtype of the inference copy (see ``chesszero.inference``): bf16/fp16 on
+    CUDA as configured, fp32 on CPU."""
+    return autocast_dtype(cfg, device)
 
 
 # --------------------------------------------------------------------------- output
@@ -286,25 +278,37 @@ def run_selfplay_generation(
         return stats
 
     device = torch.device(cfg.run.device)
-    amp = autocast_dtype(cfg, device)
+    per_manager = max(1, math.ceil(cfg.selfplay.concurrent_games / PIPELINE_DEPTH))
+    net = InferenceNet(
+        model,
+        device,
+        inference_dtype(cfg, device),
+        max_batch=per_manager,
+        compile=cfg.selfplay.compile_inference,
+    )
     settings = manager_settings(cfg)
+    settings["concurrent_games"] = per_manager
     settings["resign_enabled"] = generation >= cfg.selfplay.resign.enabled_from_generation
-    mgr = _core.SelfPlayManager(selfplay_seed(cfg, generation, done), **settings)
+    base_seed = selfplay_seed(cfg, generation, done)
+    managers = [
+        _core.SelfPlayManager((base_seed + 7919 * j) % 2**63, **settings)
+        for j in range(PIPELINE_DEPTH)
+    ]
     sims = f"{cfg.selfplay.sims_full}/{cfg.selfplay.sims_fast}"
     writer = ChunkWriter(gen_dir, generation, next_index, sims)
-
-    model.eval()
     start = last_report = time.perf_counter()
-    while done + writer.games_written + len(writer.pending) < target:
-        if should_stop is not None and should_stop():
-            stats.stopped = True
-            break
-        planes = mgr.prepare_batch()
-        policy, wdl = evaluate_batch(model, planes, device, amp)
-        mgr.apply_batch(policy, wdl)
-        stats.positions_evaluated += len(planes)
+
+    def written() -> int:
+        return done + writer.games_written + len(writer.pending)
+
+    def submit(slot: int, _mgr: Any, pieces: np.ndarray, meta: np.ndarray) -> Any:
+        stats.positions_evaluated += len(pieces)
+        return net.submit(pieces, meta, slot)
+
+    def after_apply(mgr: Any) -> bool:
+        nonlocal last_report
         for game in mgr.drain_finished():
-            if done + writer.games_written + len(writer.pending) >= target:
+            if written() >= target:
                 break
             writer.add(game)
             stats.games += 1
@@ -317,6 +321,12 @@ def run_selfplay_generation(
             stats.seconds = now - start
             print(f"[selfplay gen {generation}] {stats.summary()}", flush=True)
             last_report = now
+        if should_stop is not None and should_stop():
+            stats.stopped = True
+            return False
+        return written() < target
+
+    pipelined(managers, submit, after_apply)
     writer.flush()
     stats.seconds = time.perf_counter() - start
     return stats

@@ -4,7 +4,7 @@ Steps (docs/ARCHITECTURE.md, "Training"):
 
 1. Load the newest chunks into the :class:`~chesszero.train.buffer.ReplayBuffer`.
 2. ``steps = steps_for_generation(new_samples, batch_size, target_sample_reuse)``.
-3. For each step: sample a batch, unpack planes, forward under
+3. For each step: sample a batch, unpack planes on the GPU, forward under
    ``torch.autocast(dtype=torch.bfloat16)`` (Blackwell supports bf16 natively, so no
    GradScaler is needed), compute :func:`~chesszero.train.loss.chesszero_loss`,
    backward, clip gradients, AdamW step, LR schedule (linear warm-up, then constant;
@@ -29,6 +29,7 @@ import numpy as np
 import torch
 
 from chesszero.config import Config, WindowCfg
+from chesszero.data.format import unpack_planes_torch
 from chesszero.metrics import MetricLogger, NullLogger
 from chesszero.model.base import ChessNet
 from chesszero.selfplay.driver import autocast_dtype
@@ -121,7 +122,7 @@ def train_generation(
             group["lr"] = lr
         batch = _to_device(buffer.sample_batch(cfg.train.batch_size), device)
         with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
-            out = model(batch["planes"])
+            out = model(unpack_planes_torch(batch["pieces"], batch["meta"]))
         loss, metrics = chesszero_loss(
             out, batch, cfg.train.value_loss_weight, cfg.train.moves_left_loss_weight
         )
@@ -182,7 +183,8 @@ def evaluate_on_chunks(
     for start in range(0, n, batch_size):
         idx = np.arange(start, min(n, start + batch_size))
         batch = _to_device(buf.batch_at(idx), device)
-        _, metrics = chesszero_loss(model(batch["planes"]), batch)
+        planes = unpack_planes_torch(batch["pieces"], batch["meta"])
+        _, metrics = chesszero_loss(model(planes), batch)
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v * len(idx)
     return {k: v / n for k, v in sums.items()}

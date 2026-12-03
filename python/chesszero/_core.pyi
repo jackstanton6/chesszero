@@ -32,18 +32,20 @@ class SelfPlayManager:
     def __init__(self, seed: int, **settings: float | int | bool) -> None:
         """Any field of cz_selfplay::SelfPlayConfig (concurrent_games, sims_full,
         sims_fast, p_full, temperature, temperature_plies, random_opening_plies,
-        random_opening_min_plies, paired_openings, max_games, max_plies,
+        random_opening_min_plies, paired_openings, max_games, target_batch, max_plies,
         policy_softmax_temp, resign_enabled, resign_threshold, resign_disabled_fraction)
         or cz_mcts::SearchConfig (cpuct_init, cpuct_base, fpu_reduction,
-        root_fpu_reduction, dirichlet_alpha, dirichlet_epsilon). Unknown names raise
+        root_fpu_reduction, dirichlet_alpha, dirichlet_epsilon, max_leaves_per_tree).
+        Unknown names raise
         ValueError; sims_full and sims_fast must be >= 2."""
     @property
     def num_slots(self) -> int: ...
     @property
     def active_games(self) -> int: ...
-    def prepare_batch(self) -> npt.NDArray[np.float32]:
-        """Planes of shape (n, 22, 8, 8), one leaf per active game; n == 0 when a
-        max_games-capped manager has finished every game."""
+    def prepare_batch(self) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint8]]:
+        """Compact batch (pieces (n, 12), meta (n, 4)): one leaf per active game (more
+        with target_batch). n == 0 once a max_games manager has finished every game.
+        Runs on all cores with the GIL released."""
     def batch_roots(self) -> list[tuple[int, bool]]:
         """(game_index, white_to_move_at_root) per position of the current batch."""
     def apply_batch(
@@ -62,8 +64,8 @@ class PositionSearch:
     def __init__(
         self, fens: list[str], sims: int, policy_softmax_temp: float = 1.0, **search: float
     ) -> None: ...
-    def prepare_batch(self) -> npt.NDArray[np.float32]:
-        """(n, 22, 8, 8); n == 0 when every search has run `sims` simulations."""
+    def prepare_batch(self) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint8]]:
+        """Compact batch (pieces (n, 12), meta (n, 4)); n == 0 when every search is done."""
     def apply_batch(
         self, policy_logits: npt.NDArray[np.float32], wdl_logits: npt.NDArray[np.float32]
     ) -> None: ...

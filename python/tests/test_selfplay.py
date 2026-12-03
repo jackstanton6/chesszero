@@ -21,8 +21,9 @@ FAST = {"sims_full": 8, "sims_fast": 4, "max_plies": 40}
 def _play_uniform(mgr, games: int) -> list[dict]:
     done: list[dict] = []
     while len(done) < games:
-        planes = mgr.prepare_batch()
-        n = len(planes)
+        pieces, meta = mgr.prepare_batch()
+        assert pieces.shape == (len(pieces), 12) and meta.shape == (len(pieces), 4)
+        n = len(pieces)
         mgr.apply_batch(
             np.zeros((n, POLICY_SIZE), dtype=np.float32), np.zeros((n, 3), dtype=np.float32)
         )
@@ -116,3 +117,20 @@ def test_pgn_movetext() -> None:
     pgn = game_to_pgn(game, generation=3, round_no=1, sims="8/4")
     assert "1. f3 e5 2. g4 Qh4# 0-1" in pgn
     assert '[Termination "checkmate"]' in pgn
+
+
+def test_inference_net_matches_the_model() -> None:
+    from chesszero.data.format import unpack_planes
+    from chesszero.inference import InferenceNet
+
+    model = _tiny_model()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    mgr = core.SelfPlayManager(0, concurrent_games=5, **FAST)
+    pieces, meta = mgr.prepare_batch()
+    policy, wdl = InferenceNet(model, "cpu").evaluate(pieces, meta)
+    with torch.no_grad():
+        ref = model.eval()(torch.from_numpy(unpack_planes(pieces, meta)))
+    np.testing.assert_allclose(policy, ref.policy.numpy(), atol=1e-5)
+    np.testing.assert_allclose(wdl, ref.wdl.numpy(), atol=1e-5)

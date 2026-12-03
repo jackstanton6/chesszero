@@ -38,8 +38,7 @@ def test_suite_lists_exactly_the_mating_moves() -> None:
 def test_position_search_finds_mates_with_a_uniform_net() -> None:
     suite = _suite()[:10]
     ps = core.PositionSearch([f for f, _ in suite], 200, root_fpu_reduction=0.0)
-    while len(planes := ps.prepare_batch()):
-        n = len(planes)
+    while n := len(ps.prepare_batch()[0]):
         ps.apply_batch(np.zeros((n, POLICY_SIZE), np.float32), np.zeros((n, 3), np.float32))
     for (fen, mates), r in zip(suite, ps.results(), strict=True):
         assert r["best_move"] in mates, fen

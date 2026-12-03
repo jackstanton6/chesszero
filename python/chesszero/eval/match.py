@@ -6,10 +6,11 @@ noise, temperature 0 after the opening, a fixed simulation budget for both sides
 are written as PGN (we write PGN ourselves; python-chess is GPL and must not be a
 dependency).
 
-Implementation: the ``SelfPlayManager`` in match mode (``paired_openings``,
-``max_games``). Model A plays white in even-numbered games, black in odd ones. Each
-batch is split by ``batch_roots()``: the player to move at a game's *root* owns that
-whole search, so its network evaluates every leaf of it.
+Implementation: ``SelfPlayManager``s in match mode (``paired_openings``, ``max_games``),
+pipelined like self-play (``chesszero.inference.pipelined``). Model A plays white in
+even-numbered games, black in odd ones. Each batch is split by ``batch_roots()``: the
+player to move at a game's *root* owns that whole search, so its network evaluates every
+leaf of it. Per-manager game indices are offset so they stay unique (and keep parity).
 """
 
 from __future__ import annotations
@@ -25,8 +26,9 @@ import torch
 from chesszero import _core
 from chesszero.constants import POLICY_SIZE
 from chesszero.eval.elo import score
+from chesszero.inference import PIPELINE_DEPTH, InferenceNet, Pending, pipelined
 from chesszero.model.base import ChessNet
-from chesszero.selfplay.driver import evaluate_batch, game_to_pgn
+from chesszero.selfplay.driver import game_to_pgn
 
 
 @dataclass
@@ -49,6 +51,21 @@ class MatchResult:
         return score(self.wins, self.draws, self.losses)
 
 
+class _SplitPending:
+    """One manager's batch, evaluated half by model A and half by model B."""
+
+    def __init__(self, n: int, a_owns: np.ndarray, pa: Pending | None, pb: Pending | None):
+        self.n, self.a_owns, self.pa, self.pb = n, a_owns, pa, pb
+
+    def wait(self) -> tuple[np.ndarray, np.ndarray]:
+        policy = np.empty((self.n, POLICY_SIZE), dtype=np.float32)
+        wdl = np.empty((self.n, 3), dtype=np.float32)
+        for pending, mask in ((self.pa, self.a_owns), (self.pb, ~self.a_owns)):
+            if pending is not None:
+                policy[mask], wdl[mask] = pending.wait()
+        return policy, wdl
+
+
 def play_match(
     model_a: ChessNet,
     model_b: ChessNet,
@@ -57,59 +74,76 @@ def play_match(
     seed: int,
     *,
     device: torch.device | str = "cpu",
-    amp_dtype: torch.dtype | None = None,
+    dtype: torch.dtype | None = torch.bfloat16,
+    compile: bool = False,
     opening_plies: int = 8,
     max_plies: int = 450,
-    concurrency: int = 256,
+    concurrency: int = 2048,
     search: dict[str, Any] | None = None,
     pgn_path: Path | None = None,
     name_a: str = "A",
     name_b: str = "B",
 ) -> MatchResult:
-    """Play ``games`` games (rounded up to even) between two models. Result is A's view.
+    """Play ``games`` games between two models (rounded up to a multiple of 4: pairs of
+    colour-swapped games, split over the pipelined managers). Result is A's view.
 
     ``search`` holds extra ``SearchConfig`` settings (e.g. ``cpuct_init``); Dirichlet
-    noise is always off.
+    noise is always off. ``dtype``/``compile`` configure the inference copies (see
+    ``chesszero.inference``).
     """
-    games += games % 2
-    device = torch.device(device)
-    mgr = _core.SelfPlayManager(
-        seed,
-        concurrent_games=min(concurrency, games),
-        sims_full=sims,
-        sims_fast=sims,
-        p_full=1.0,
-        temperature_plies=0,
-        random_opening_plies=opening_plies,
-        random_opening_min_plies=opening_plies,
-        paired_openings=True,
-        max_games=games,
-        max_plies=max_plies,
-        resign_enabled=False,
-        **{**(search or {}), "dirichlet_epsilon": 0.0},
-    )
-    model_a.eval()
-    model_b.eval()
-    result = MatchResult(0, 0, 0, pgn_path)
+    step = 2 * PIPELINE_DEPTH
+    games = -(-games // step) * step
+    per_manager = games // PIPELINE_DEPTH
+    in_flight = min(per_manager, -(-concurrency // PIPELINE_DEPTH))
+    # No new games start in a match, so as games finish the batches would shrink and the
+    # last long games would crawl along in lock-step. target_batch makes each search
+    # contribute several leaves instead (up to max_leaves_per_tree).
+    target_batch = -(-concurrency // PIPELINE_DEPTH)
+    max_batch = target_batch + in_flight
+    net_a = InferenceNet(model_a, device, dtype, max_batch=max_batch, compile=compile)
+    net_b = InferenceNet(model_b, device, dtype, max_batch=max_batch, compile=compile)
+    managers = [
+        _core.SelfPlayManager(
+            (seed + 7919 * j) % 2**63,
+            concurrent_games=in_flight,
+            sims_full=sims,
+            sims_fast=sims,
+            p_full=1.0,
+            temperature_plies=0,
+            random_opening_plies=opening_plies,
+            random_opening_min_plies=opening_plies,
+            paired_openings=True,
+            max_games=per_manager,
+            target_batch=target_batch,
+            max_plies=max_plies,
+            resign_enabled=False,
+            **{**(search or {}), "dirichlet_epsilon": 0.0},
+        )
+        for j in range(PIPELINE_DEPTH)
+    ]
+    index_of = {id(m): j for j, m in enumerate(managers)}
+
+    def submit(slot: int, mgr: Any, pieces: np.ndarray, meta: np.ndarray) -> _SplitPending:
+        # Model A plays white in each manager's even games.
+        a_owns = np.array([white == (g % 2 == 0) for g, white in mgr.batch_roots()])
+        pa = net_a.submit(pieces[a_owns], meta[a_owns], slot) if a_owns.any() else None
+        pb = net_b.submit(pieces[~a_owns], meta[~a_owns], slot) if (~a_owns).any() else None
+        return _SplitPending(len(pieces), a_owns, pa, pb)
+
     finished: list[dict[str, Any]] = []
-    while True:
-        planes = mgr.prepare_batch()
-        n = len(planes)
-        if n == 0:
-            break
-        roots = mgr.batch_roots()
-        a_owns = np.array([white == (g % 2 == 0) for g, white in roots])
-        policy = np.empty((n, POLICY_SIZE), dtype=np.float32)
-        wdl = np.empty((n, 3), dtype=np.float32)
-        for model, mask in ((model_a, a_owns), (model_b, ~a_owns)):
-            if mask.any():
-                policy[mask], wdl[mask] = evaluate_batch(model, planes[mask], device, amp_dtype)
-        mgr.apply_batch(policy, wdl)
-        finished.extend(mgr.drain_finished())
-    # The last games end inside the final prepare_batch, which then returns n == 0.
-    finished.extend(mgr.drain_finished())
+
+    def collect(mgr: Any) -> bool:
+        for g in mgr.drain_finished():
+            g["game_index"] += index_of[id(mgr)] * per_manager  # unique, parity kept
+            finished.append(g)
+        return True
+
+    pipelined(managers, submit, collect)
+    for mgr in managers:  # the last games end inside the final prepare_batch
+        collect(mgr)
     if len(finished) != games:
         raise RuntimeError(f"match finished {len(finished)} of {games} games")
+    result = MatchResult(0, 0, 0, pgn_path)
 
     finished.sort(key=lambda g: g["game_index"])
     for g in finished:

@@ -23,8 +23,9 @@ import torch
 
 from chesszero import _core
 from chesszero.config import load_config
+from chesszero.inference import InferenceNet
 from chesszero.model.base import ChessNet
-from chesszero.selfplay.driver import autocast_dtype, evaluate_batch
+from chesszero.selfplay.driver import inference_dtype
 
 SUITE = Path(__file__).parent / "data" / "mate_in_1.fen"
 
@@ -44,16 +45,16 @@ def run_suite(
     sims: int,
     search: dict,
     device: torch.device,
-    amp: torch.dtype | None = None,
+    dtype: torch.dtype | None = None,
 ) -> list[dict]:
     """Search every FEN with ``model``; return ``PositionSearch.results()``."""
     ps = _core.PositionSearch(fens, sims, **search)
-    model.eval()
+    net = InferenceNet(model, device, dtype, max_batch=max(1, len(fens)), slots=1)
     while True:
-        planes = ps.prepare_batch()
-        if len(planes) == 0:
+        pieces, meta = ps.prepare_batch()
+        if len(pieces) == 0:
             return ps.results()
-        ps.apply_batch(*evaluate_batch(model, planes, device, amp))
+        ps.apply_batch(*net.evaluate(pieces, meta))
 
 
 def main() -> int:
@@ -75,8 +76,8 @@ def main() -> int:
         if not k.startswith("dirichlet")  # PositionSearch never adds noise
     }
     suite = load_suite()
-    amp = autocast_dtype(cfg, device)
-    results = run_suite(model, [f for f, _ in suite], args.sims, search, device, amp)
+    dtype = inference_dtype(cfg, device)
+    results = run_suite(model, [f for f, _ in suite], args.sims, search, device, dtype)
     found = 0
     for (fen, mates), r in zip(suite, results, strict=True):
         if r["best_move"] in mates:

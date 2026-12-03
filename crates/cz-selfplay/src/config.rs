@@ -26,6 +26,12 @@ pub struct SelfPlayConfig {
     pub paired_openings: bool,
     /// Stop starting new games after this many (0 = unlimited, the self-play default).
     pub max_games: u64,
+    /// Keep batches near this size by taking several leaves from each search when few
+    /// games are active (up to `SearchConfig::max_leaves_per_tree`, kept apart by
+    /// virtual loss). 0 = always one leaf per game (self-play: slots are refilled, so
+    /// batches stay full anyway). Matches need it: no new games start, and the last long
+    /// games would otherwise crawl along in lock-step with tiny batches.
+    pub target_batch: usize,
     /// Adjudicate a draw after this many plies.
     pub max_plies: u32,
     /// Resign when the root expected score `W - L` stays below `resign_threshold` for
@@ -51,6 +57,7 @@ impl Default for SelfPlayConfig {
             random_opening_min_plies: 0,
             paired_openings: false,
             max_games: 0,
+            target_batch: 0,
             max_plies: 450,
             resign_enabled: false,
             resign_threshold: -0.9,

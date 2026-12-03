@@ -85,7 +85,7 @@ def _cmd_match(args: argparse.Namespace) -> int:
     from chesszero.eval.elo import elo_diff, score_stderr
     from chesszero.eval.match import play_match
     from chesszero.loop import run_dir_for, search_settings
-    from chesszero.selfplay.driver import autocast_dtype
+    from chesszero.selfplay.driver import inference_dtype
     from chesszero.train.checkpoint import load_checkpoint
 
     cfg = load_config(args.config)
@@ -103,7 +103,8 @@ def _cmd_match(args: argparse.Namespace) -> int:
         sims=sims,
         seed=args.seed,
         device=device,
-        amp_dtype=autocast_dtype(cfg, device),
+        dtype=inference_dtype(cfg, device),
+        compile=cfg.selfplay.compile_inference,
         opening_plies=cfg.gating.opening_plies,
         max_plies=cfg.selfplay.max_plies,
         concurrency=cfg.selfplay.concurrent_games,

@@ -166,3 +166,33 @@ _FLAG_PLANES = [
     (17, 1 << 3),  # THEM_OOO
     (20, 1 << 4),  # BLACK_TO_MOVE
 ]
+
+
+def unpack_planes_torch(pieces, meta, dtype=None):  # noqa: ANN001, ANN201 (torch is optional here)
+    """:func:`unpack_planes` on the GPU: ``pieces`` int64 ``(N, 12)`` (the uint64 bitboards
+    reinterpreted), ``meta`` uint8 ``(N, 4)``, both torch tensors on any device. Returns
+    ``(N, 22, 8, 8)`` in ``dtype`` (default float32) on the same device.
+
+    Sending this compact form (100 bytes per position) instead of float planes (5.6 kB)
+    cuts host-to-GPU traffic by 56x and spares the CPU from filling planes.
+    Bit ``i`` is extracted as ``(x >> i) & 1``; for ``i = 63`` the arithmetic shift of a
+    negative int64 still leaves the sign bit in bit 0, so all 64 squares come out right.
+    """
+    import torch
+
+    dtype = dtype or torch.float32
+    n, device = pieces.shape[0], pieces.device
+    shifts = torch.arange(64, device=device)
+    planes = torch.zeros((n, NUM_PLANES, 64), dtype=dtype, device=device)
+    planes[:, :12] = ((pieces.unsqueeze(-1) >> shifts) & 1).to(dtype)
+
+    flags = meta[:, 0].long()
+    flag_planes = [p for p, _ in _FLAG_PLANES]
+    flag_bits = torch.tensor([b for _, b in _FLAG_PLANES], device=device)
+    set_ = ((flags[:, None] & flag_bits) != 0).to(dtype)  # (N, 7)
+    planes[:, flag_planes] = set_[:, :, None].expand(-1, -1, 64)
+    ep = meta[:, 1].long()  # 255 = none never equals a square
+    planes[:, 18] = (shifts[None, :] == ep[:, None]).to(dtype)
+    planes[:, 19] = (meta[:, 2].float() / 100.0).to(dtype)[:, None]
+    planes[:, 21] = 1
+    return planes.view(n, NUM_PLANES, 8, 8)

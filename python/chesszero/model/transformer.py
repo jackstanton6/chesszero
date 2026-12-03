@@ -38,6 +38,7 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from chesszero import _core
@@ -67,6 +68,71 @@ def _policy_gather_index() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return gather, flat[is_promo], table[is_promo, 2]
 
 
+class SelfAttention(nn.Module):
+    """Multi-head self-attention with a fused QKV projection and
+    ``F.scaled_dot_product_attention`` (flash / memory-efficient kernels).
+
+    Parameter names match ``nn.MultiheadAttention`` (``in_proj_weight``,
+    ``in_proj_bias``, ``out_proj``) so checkpoints of the earlier
+    ``nn.TransformerEncoderLayer`` version load unchanged.
+    """
+
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        if d_model % n_heads:
+            raise ValueError(f"d_model {d_model} is not divisible by n_heads {n_heads}")
+        self.n_heads = n_heads
+        self.in_proj_weight = nn.Parameter(torch.empty(3 * d_model, d_model))
+        self.in_proj_bias = nn.Parameter(torch.zeros(3 * d_model))
+        self.out_proj = nn.Linear(d_model, d_model)
+        nn.init.xavier_uniform_(self.in_proj_weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, d = x.shape
+        qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias)
+        q, k, v = qkv.view(b, t, 3, self.n_heads, d // self.n_heads).permute(2, 0, 3, 1, 4)
+        y = F.scaled_dot_product_attention(q, k, v)  # (b, heads, t, d_head)
+        return self.out_proj(y.transpose(1, 2).reshape(b, t, d))
+
+
+class EncoderLayer(nn.Module):
+    """Pre-LayerNorm transformer block: x + Attn(LN(x)), then x + FFN(LN(x)).
+
+    Written out instead of using ``nn.TransformerEncoderLayer`` because the built-in
+    layer's inference fast path is one opaque fused op that ``torch.compile`` cannot see
+    into: with this plain version, compile fuses the LayerNorms with the surrounding
+    adds and casts (~25% faster inference for the tiny net). Pre-LN keeps gradients
+    well-behaved without a long warm-up; that is why nearly every modern transformer
+    uses it. Same parameter names as the built-in layer.
+    """
+
+    def __init__(self, d_model: int, n_heads: int, ffn_dim: int) -> None:
+        super().__init__()
+        self.self_attn = SelfAttention(d_model, n_heads)
+        self.linear1 = nn.Linear(d_model, ffn_dim)
+        self.linear2 = nn.Linear(ffn_dim, d_model)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.norm1(x))
+        return x + self.linear2(F.gelu(self.linear1(self.norm2(x))))
+
+
+class Encoder(nn.Module):
+    def __init__(self, cfg: ModelCfg) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            EncoderLayer(cfg.d_model, cfg.n_heads, cfg.ffn_dim) for _ in range(cfg.n_layers)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
 class ChessTransformer(ChessNet):
     arch_name = "transformer"
 
@@ -81,18 +147,9 @@ class ChessTransformer(ChessNet):
         self.embed = nn.Linear(NUM_PLANES, d)
         self.pos = nn.Parameter(torch.randn(64, d) * 0.02)
 
-        # 2. Encoder. Pre-LayerNorm (norm_first) keeps gradients well-behaved without a
-        #    long warm-up; that is why nearly every modern transformer uses it.
-        layer = nn.TransformerEncoderLayer(
-            d_model=d,
-            nhead=cfg.n_heads,
-            dim_feedforward=cfg.ffn_dim,
-            dropout=0.0,  # self-play data is plentiful and non-repeating: no dropout
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(layer, cfg.n_layers, enable_nested_tensor=False)
+        # 2. Encoder: n_layers pre-LayerNorm blocks (no dropout: self-play data is
+        #    plentiful and never repeats exactly).
+        self.encoder = Encoder(cfg)
         self.final_norm = nn.LayerNorm(d)  # pre-norm stacks need one at the end
 
         # 3. Attention policy head: logit(from -> to) = q_from . k_to / sqrt(d).

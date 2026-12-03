@@ -147,9 +147,25 @@ impl<G: Game> Search<G> {
     /// If two in-flight requests reached the same leaf, the second one only backs up
     /// its value; the children already exist.
     pub fn apply(&mut self, leaf: &LeafRequest<G>, eval: &Evaluation) {
+        let moves = if self.tree.nodes[leaf.node as usize].expanded {
+            Vec::new()
+        } else {
+            leaf.position.legal_moves()
+        };
+        self.apply_with_moves(leaf, &moves, eval);
+    }
+
+    /// [`Search::apply`] with the leaf's legal moves already generated (callers that
+    /// needed them for the priors anyway save a second move generation). `moves` must
+    /// be `leaf.position.legal_moves()`; it is ignored if the leaf is already expanded.
+    pub fn apply_with_moves(
+        &mut self,
+        leaf: &LeafRequest<G>,
+        moves: &[G::Move],
+        eval: &Evaluation,
+    ) {
         let node = leaf.node;
         if !self.tree.nodes[node as usize].expanded {
-            let moves = leaf.position.legal_moves();
             assert_eq!(
                 moves.len(),
                 eval.priors.len(),
@@ -168,6 +184,18 @@ impl<G: Game> Search<G> {
             n.expanded = true;
         }
         self.backup(node, eval.wdl, true);
+    }
+
+    /// Undo `select_leaf` for a leaf that will not be evaluated (e.g. a collision: the
+    /// same unexpanded leaf was selected twice for one batch). Removes its virtual loss.
+    pub fn cancel(&mut self, leaf: &LeafRequest<G>) {
+        let vl = self.config.virtual_loss;
+        let mut id = Some(leaf.node);
+        while let Some(i) = id {
+            let n = &mut self.tree.nodes[i as usize];
+            n.in_flight = n.in_flight.saturating_sub(vl);
+            id = n.parent;
+        }
     }
 
     /// Mix Dirichlet noise into the root priors (self-play exploration).
@@ -403,6 +431,16 @@ mod tests {
         }
         search.tree.nodes[ids[2] as usize].prior = 0.9;
         assert_eq!(search.choose_move(0.0, &mut rng()), 2);
+    }
+
+    #[test]
+    fn phase2_cancel_removes_virtual_loss() {
+        let mut search = expanded_root();
+        let a = search.select_leaf().unwrap();
+        assert_eq!(search.tree.root().in_flight, 1);
+        search.cancel(&a);
+        assert!(search.tree.nodes.iter().all(|n| n.in_flight == 0));
+        assert_eq!(search.tree.root().visits, 1, "no visit was added");
     }
 
     #[test]

@@ -27,7 +27,7 @@ import numpy as np
 
 from chesszero.config import WindowCfg
 from chesszero.constants import POLICY_SIZE
-from chesszero.data.format import ChunkArrays, read_chunk, unpack_planes
+from chesszero.data.format import ChunkArrays, read_chunk
 
 
 def window_size(total_samples: int, cfg: WindowCfg) -> int:
@@ -125,7 +125,8 @@ class ReplayBuffer:
     def sample_batch(self, batch_size: int) -> dict[str, np.ndarray]:
         """Uniformly sample a batch (with replacement).
 
-        Returns ``planes`` (B, 22, 8, 8) f32, ``policy`` (B, 1858) f32 search
+        Returns ``pieces`` (B, 12) int64 and ``meta`` (B, 4) uint8 (the compact position;
+        expand with ``unpack_planes_torch`` on the GPU), ``policy`` (B, 1858) f32 search
         probabilities, ``legal_mask`` (B, 1858) bool, ``wdl`` (B, 3) f32 targets and
         ``plies_left`` (B,) f32.
         """
@@ -156,7 +157,8 @@ class ReplayBuffer:
         wdl = (1 - self.value_q_mix) * z + self.value_q_mix * f["root_wdl"][idx]
 
         return {
-            "planes": unpack_planes(f["pieces"][idx], f["meta"][idx]),
+            "pieces": f["pieces"][idx].view(np.int64),
+            "meta": f["meta"][idx],
             "policy": policy,
             "legal_mask": legal,
             "wdl": wdl,
