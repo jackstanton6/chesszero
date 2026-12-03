@@ -48,3 +48,14 @@ def test_position_search_finds_mates_with_a_uniform_net() -> None:
 def test_position_search_rejects_unknown_settings() -> None:
     with pytest.raises(ValueError, match="nope"):
         core.PositionSearch([], 10, nope=1)
+
+
+def test_mates_are_played_even_with_two_simulations() -> None:
+    """Expansion flags mate-in-one moves as proven wins and the search plays them, so
+    the suite is solved after the root's first expansion, with any FPU setting."""
+    suite = _suite()
+    ps = core.PositionSearch([f for f, _ in suite], 2, root_fpu_reduction=0.3)
+    while n := len(ps.prepare_batch()[0]):
+        ps.apply_batch(np.zeros((n, POLICY_SIZE), np.float32), np.zeros((n, 3), np.float32))
+    for (fen, mates), r in zip(suite, ps.results(), strict=True):
+        assert r["best_move"] in mates, fen

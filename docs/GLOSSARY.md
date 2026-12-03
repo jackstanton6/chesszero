@@ -32,7 +32,9 @@ text format for whole games. UCI is the text protocol engines speak, and also th
 `e2e4`, `e7e8q`.
 
 **FPU (first-play urgency)**: the value the search assumes for a move it has not tried yet.
-We use "parent's value minus 0.3".
+We use "parent's value minus 0.3" inside the tree, and "parent's value" (reduction 0) at the
+root during self-play, so small searches spread their visits instead of piling them onto the
+first move tried (see ARCHITECTURE §9).
 
 **Gating**: a match between the newly trained network and the current best. The new one is
 promoted only if it scores well enough (55%). The alternative is "always use the latest".
@@ -65,6 +67,11 @@ quarter get a full search and become training data. More training value per GPU-
 
 **Policy**: the network's probability distribution over moves: "how promising each move looks".
 The search's visit counts form an improved policy that the network is trained to imitate.
+
+**Proven win (mate in one)**: a move the search knows wins on the spot, because it delivers
+checkmate. Every newly expanded position checks its moves for this; such a move is always
+selected and always played, whatever its prior or visit count. A small step towards Leela's
+"certainty propagation", which proves wins and losses deeper in the tree.
 
 **PUCT**: the rule MCTS uses to decide which move to explore next. It balances the average
 result so far (*exploitation*) against the network's prior and how rarely the move has been

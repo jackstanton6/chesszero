@@ -379,6 +379,18 @@ policy and value heads' last layers are also zero-initialised, so an untrained n
 exactly neutral instead of slightly preferring repetitions; that alone took repetitions from
 28/32 to 17/32.)
 
+**Proven wins (mate in one).** When a position is expanded, every legal move is checked for
+immediate checkmate (`Game::is_winning_move`; for chess a copy of the bare board, one `play`,
+and a move-generation probe only if the move gives check). Such a child is flagged `wins_now`:
+selection always picks it, and `choose_move` always plays it, whatever the temperature. This
+fixed a Phase 2 exit-criterion failure: at 200 simulations the gen-10 `tiny` net found only
+42/50 mates in one, because a trained policy gives an unusual mating move a tiny prior (never
+visited in 5 misses) and a mate visited late can still lose the most-visits vote (3 misses).
+With the shortcut: 50/50 at 200 simulations (and even at 2), at no measurable throughput
+cost. One level up it works through the values: a move that allows a mate in one is refuted
+on every visit, so it quickly looks lost. Deeper proofs (Leela's certainty propagation, an
+MCTS-solver) are a possible Phase 4 experiment.
+
 **Expansion and backup:** the leaf's position is encoded; the network's logits over legal
 moves are softmaxed (optionally with a policy temperature) into priors `P`; one child is
 created per legal move; the WDL value is added to every node on the path, flipped at each

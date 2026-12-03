@@ -6,8 +6,9 @@ opening books and no engine evaluations. The goal for v1 is **club strength (abo
 1800–2200 Elo)** on a single home GPU. It ships with a desktop app where you can play
 against any stage of its training and watch it think.
 
-> **Status: Phase 0 wrapping up; Phase 1 next.** The repository layout, documentation,
-> interfaces and tests are in place. Nothing has been trained yet. Follow [docs/PLAN.md](docs/PLAN.md).
+> **Status: Phase 2 done; Phase 3 next.** The full self-play → train → gate loop runs and
+> learns: after 10 generations (~5 minutes each on an RTX 5070 Ti) the `tiny` network beats
+> its random starting point 197–3. Results and next steps: [docs/PLAN.md](docs/PLAN.md).
 
 **Why this project exists.** It is a learning project for someone already fluent in Rust and
 Python. The point is to understand **machine learning** (self-play reinforcement learning,
@@ -110,6 +111,7 @@ uv venv --python 3.13
 .venv\Scripts\activate
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
 uv pip install -e ".[dev]"            # builds the Rust extension with maturin
+uv pip install -e ".[compile]"        # Windows: Triton for torch.compile (~25% faster inference)
 
 # 3. Check everything
 python scripts/check_env.py           # GPU, sm_120 kernels, bf16, Rust extension
@@ -119,7 +121,10 @@ pytest
 # 4. Later phases
 $env:CHESSZERO_PHASE=1; pytest                                            # (Phase 1) exit tests, Python
 cargo test --workspace --exclude cz-py -- --include-ignored phase1        # (Phase 1) exit tests, Rust
-chesszero loop --config configs/debug.yaml                                # (Phase 2) tiny end-to-end run
+chesszero loop --config configs/debug.yaml                                # (Phase 2) plumbing check, CPU
+chesszero loop --config configs/tiny.yaml --generations 10                # (Phase 2) first real run, GPU
+chesszero match --config configs/tiny.yaml --a 10 --b 0 --games 200       # (Phase 2) did it learn?
+python scripts/mate_in_1.py --config configs/tiny.yaml --generation 10    # (Phase 2) search sanity check
 chesszero loop --config configs/small.yaml                                # (Phase 4) the real run
 tensorboard --logdir runs/small-v1/tb                                     # (Phase 4) monitoring
 ```

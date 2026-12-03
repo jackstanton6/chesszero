@@ -86,7 +86,15 @@ impl<G: Game> Search<G> {
     ///
     /// Statistics include virtual loss: each in-flight visit counts as a completed visit
     /// that was lost, which steers parallel selections in one tree apart.
+    ///
+    /// A child whose move wins on the spot (`wins_now`) is always selected: it is the
+    /// best move by proof, so every simulation spent elsewhere is wasted. Backing up its
+    /// exact win also makes the move *before* it look lost for the opponent, which is
+    /// how "don't allow a mate in one" emerges one level up without a full solver.
     fn select_child(&self, parent: NodeId) -> NodeId {
+        if let Some(win) = self.winning_child(parent) {
+            return win;
+        }
         let p = &self.tree.nodes[parent as usize];
         let parent_n = p.visits + p.in_flight;
         let explore = self.config.cpuct(parent_n) * (parent_n.max(1) as f32).sqrt();
@@ -172,12 +180,14 @@ impl<G: Game> Search<G> {
                 "evaluator must return one prior per legal move"
             );
             let first = self.tree.nodes.len() as NodeId;
-            self.tree.nodes.extend(
-                moves
-                    .iter()
-                    .zip(&eval.priors)
-                    .map(|(&mv, &prior)| Node::new(Some(mv), Some(node), prior)),
-            );
+            let position = &leaf.position;
+            self.tree
+                .nodes
+                .extend(moves.iter().zip(&eval.priors).map(|(&mv, &prior)| {
+                    let mut child = Node::new(Some(mv), Some(node), prior);
+                    child.wins_now = position.is_winning_move(mv);
+                    child
+                }));
             let n = &mut self.tree.nodes[node as usize];
             n.first_child = first;
             n.num_children = u16::try_from(moves.len()).expect("at most 65535 legal moves");
@@ -253,8 +263,13 @@ impl<G: Game> Search<G> {
     /// Choose the move to play. `temperature == 0` -> most visits (ties: higher prior);
     /// otherwise sample with probability proportional to `visits^(1/temperature)`.
     ///
+    /// A move that wins on the spot is always played, whatever the visits or temperature.
+    ///
     /// Panics if the root has no children (search not run, or a terminal root).
     pub fn choose_move(&self, temperature: f32, rng: &mut impl rand::Rng) -> G::Move {
+        if let Some(win) = self.winning_child(0) {
+            return self.tree.nodes[win as usize].mv.expect("child has a move");
+        }
         let children: Vec<&Node<G::Move>> = self
             .tree
             .children(0)
@@ -298,6 +313,13 @@ impl<G: Game> Search<G> {
             x -= w;
         }
         best() // floating-point leftovers
+    }
+
+    /// The first child of `parent` whose move wins on the spot, if any.
+    fn winning_child(&self, parent: NodeId) -> Option<NodeId> {
+        self.tree
+            .children(parent)
+            .find(|&c| self.tree.nodes[c as usize].wins_now)
     }
 
     /// Tree reuse: make the child reached by `mv` the new root and keep its subtree.

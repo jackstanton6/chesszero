@@ -23,4 +23,55 @@ impl Game for Position {
             Outcome::Draw(_) => Wdl::DRAW,
         })
     }
+
+    /// Checkmate in one. Works on a copy of the bare board (no history to clone), and
+    /// most moves are rejected after one `play` because they do not give check.
+    fn is_winning_move(&self, mv: Move) -> bool {
+        let mut board = self.board().clone();
+        board.play_unchecked(mv);
+        !board.checkers().is_empty() && !board.generate_moves(|_| true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cz_mcts::{Search, SearchConfig, UniformEvaluator};
+
+    fn pos(fen: &str) -> Position {
+        Position::from_fen(fen).unwrap()
+    }
+
+    #[test]
+    fn phase2_winning_move_is_exactly_checkmate() {
+        let p = pos("rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2");
+        let wins: Vec<String> = p
+            .legal_moves()
+            .into_iter()
+            .filter(|&m| p.is_winning_move(m))
+            .map(|m| p.to_uci(m))
+            .collect();
+        assert_eq!(wins, ["d8h4"]); // fool's mate; other checks are not mate
+        // Stalemating is not winning.
+        let p = pos("7k/8/5K2/8/8/8/8/6Q1 w - - 0 1");
+        let g1g6 = p.parse_uci("g1g6").unwrap();
+        assert!(!p.is_winning_move(g1g6));
+    }
+
+    #[test]
+    fn phase2_search_finds_a_low_prior_mate_with_few_simulations() {
+        // Back-rank mate Re8#, among ~30 moves, with a uniform (know-nothing) evaluator
+        // and only 3 simulations: expansion spots the mate, selection and the final
+        // choice take it.
+        let p = pos("6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1");
+        let mut search = Search::new(p.clone(), SearchConfig::default());
+        search.run(&mut UniformEvaluator, 3);
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0);
+        assert_eq!(p.to_uci(search.choose_move(1.0, &mut rng)), "e1e8");
+        let root = search.tree.root();
+        assert!(
+            root.q().unwrap() < -0.3,
+            "root value turns towards the proven win"
+        );
+    }
 }

@@ -32,6 +32,9 @@ pub struct Node<M> {
     pub expanded: bool,
     /// Set if the position is terminal (no network call needed).
     pub terminal: bool,
+    /// The move into this node wins on the spot (e.g. checkmate): a proven win for the
+    /// parent's side to move. Set when the parent is expanded.
+    pub wins_now: bool,
 }
 
 impl<M> Node<M> {
@@ -47,6 +50,7 @@ impl<M> Node<M> {
             num_children: 0,
             expanded: false,
             terminal: false,
+            wins_now: false,
         }
     }
 

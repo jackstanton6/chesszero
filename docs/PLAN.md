@@ -193,8 +193,9 @@ is about **correctness, not strength**.
 - [x] 2.5 Implement `play_match`; gating with `mode: gate`.
 - [x] 2.6 Wire up `chesszero loop` with `state.json` and a `PAUSE` file; kill the process in
       the middle of training and confirm it resumes.
-- [ ] Run `configs/debug.yaml` for a few generations (CPU OK), then `configs/tiny.yaml` on
+- [x] Run `configs/debug.yaml` for a few generations (CPU OK), then `configs/tiny.yaml` on
       the GPU for ~10 generations (one or two evenings of GPU time).
+      (After the throughput work a `tiny` generation takes about 5 minutes; see FEASIBILITY.md.)
 
 ### You will learn
 PyTorch and transformers from the ground up, the AlphaZero algorithm end to end, and how to
@@ -208,6 +209,22 @@ tell whether an RL system is learning (loss curves are not enough: matches are).
   the policy loss on a held-out chunk is clearly below its gen-1 value.
 - Mate-in-1 sanity check: on 50 mate-in-1 positions you set up by hand (written as FEN, no
   engine needed), the 200-simulation search finds the mate in ≥ 90%.
+
+**Results (2026-12-04, run `tiny-v1`): all met.**
+
+| Criterion | Result |
+|---|---|
+| `CHESSZERO_PHASE=2 pytest` | passes (CI runs phase 2) |
+| ≥ 10 generations, resume after a forced kill | 10 generations; killed mid-training (`taskkill /F /T`) in gen 0, restarted, the train stage was redone from checkpoint 0 and the run carried on |
+| gen 10 vs gen 0, 200 games at 200 sims | **+197 =0 −3 (98.5% ± 1.7%)** |
+| Held-out policy loss (gen-10 games) | gen 1: 2.937 (KL 0.587) → gen 10: 2.775 (KL 0.425); value loss 1.125 → 0.793, value accuracy 35% → 63% |
+| Mate-in-1, 200 sims | 42/50 at first (a trained policy gives unusual mates tiny priors). Fixed by the mate-in-one shortcut (ARCHITECTURE §9): **50/50** |
+
+Other observations: gating promoted 8 of 10 candidates (gens 7 and 9 rejected at 53% and
+50.5%); per-generation gains shrank from 95% to 55–58% as expected; draw rate stayed at
+23–31% with no colour bias; sample games are legal but weak (gen 10 still hangs its queen).
+`scripts/mate_in_1.py` and `scripts/heldout_loss.py` reproduce the checks; the suite is
+generated from seeded random games by `scripts/make_mate_in_1.py`.
 
 ### Risks
 | Risk | Mitigation |
