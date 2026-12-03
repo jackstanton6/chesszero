@@ -37,3 +37,6 @@ Thumbs.db
 
 # Local Claude settings
 .claude/settings.local.json
+
+# Personal learning notes (local only)
+/learning/

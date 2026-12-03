@@ -5,6 +5,12 @@ Each phase is split into **milestones that each teach one new thing** before the
 builds on it. Every phase ends with **exit criteria you can test**, mostly by switching on
 tests that already exist in the repository.
 
+**Learning focus.** You already write Rust and Python fluently, so the "Teaches" and "You will
+learn" sections below name the **machine-learning and chess-engine** ideas each milestone
+covers, not language features. Coding is the means; understanding self-play RL, network
+design and engine search is the goal. Time estimates assume the hours go into experiments and
+reading, not into learning the languages.
+
 | Phase | Theme | One-line goal | Your time | Calendar (est.) |
 |---|---|---|---|---|
 | 0 | Foundations | Tools work, CI is green, you can read the code | 6–12 h | 1–2 weeks |
@@ -38,8 +44,7 @@ gantt
 
 ### How to use this plan
 
-- Work one milestone at a time. Read the matching section of [LEARNING.md](LEARNING.md)
-  *first*, then build.
+- Work one milestone at a time.
 - **"Phase n is done"** means: `CHESSZERO_PHASE=n pytest` passes, `cargo test --workspace --exclude cz-py -- --include-ignored phase<n>` passes (and all earlier phases'
   tests still pass), and the exit criteria below are ticked.
 - Keep a `docs/JOURNAL.md` with a dated line per session: what you did, what broke, what you
@@ -58,30 +63,31 @@ of the repository.
 
 | # | Milestone | Teaches |
 |---|---|---|
-| 0.1 | Toolchain installed and verified | Rust, uv, CUDA on Blackwell |
-| 0.2 | The repo builds and tests pass locally and in CI | cargo, maturin, pytest, GitHub Actions |
-| 0.3 | Code-reading checkpoint | How the pieces fit together |
+| 0.1 | Toolchain installed and verified | CUDA on Blackwell (sm_120, bf16), PyTorch wheels |
+| 0.2 | The repo builds and tests pass locally and in CI | the PyO3/maturin bridge between search and training |
+| 0.3 | Code-reading checkpoint | How the AlphaZero pieces map onto this codebase |
 
 ### Tasks
 
-- [ ] Update the NVIDIA driver (this machine has 616.92 ✓; Blackwell needs ≥ 570) and keep
+- [x] Update the NVIDIA driver (this machine has 616.92 ✓; Blackwell needs ≥ 570) and keep
       the CUDA 12.8 toolkit (installed ✓; only needed for building GPU code, since PyTorch
       wheels bundle their own CUDA runtime).
-- [ ] `rustup update stable`; confirm `cargo clippy` and `cargo fmt` work.
-- [ ] `uv venv --python 3.13`, install PyTorch from the **cu128 (or newer) index**, then
+- [x] `rustup update stable`; confirm `cargo clippy` and `cargo fmt` work.
+- [x] `uv venv --python 3.13`, install PyTorch from the **cu128 (or newer) index**, then
       `uv pip install -e ".[dev]"`.
-- [ ] `python scripts/check_env.py`: all `[ok]`, including "sm_120 kernels present".
-- [ ] `cargo test --workspace --exclude cz-py` and `pytest`: green.
-- [ ] Create a GitHub repository, push, and confirm the CI workflow is green. Replace
+- [x] `python scripts/check_env.py`: all `[ok]`, including "sm_120 kernels present".
+- [x] `cargo test --workspace --exclude cz-py` and `pytest`: green.
+- [x] Create a GitHub repository, push, and confirm the CI workflow is green. Replace
       `YOUR-GITHUB-USER` in `Cargo.toml`.
-- [ ] Read README → ARCHITECTURE §1–§5 → the `lib.rs` of every crate → `selfplay/driver.py`.
+- [x] Read README → ARCHITECTURE §1–§5 → the `lib.rs` of every crate → `selfplay/driver.py`.
       Write a half-page summary in your own words in `docs/JOURNAL.md`.
-- [ ] Learning checkpoint: Rust Book ch. 1–10 (LEARNING.md, Phase 0).
+- [x] Learning checkpoint: AlphaZero explainer + Surag Nair's tutorial.
 
 ### You will learn
-How a mixed Rust/Python project is built (Cargo workspace, PyO3 extension, maturin as the
-build backend), how CUDA versions interact (driver ≥ runtime; Blackwell = sm_120 =
-CUDA 12.8+), and how CI keeps you honest.
+The shape of the AlphaZero loop and where each part lives (Rust search and self-play, PyTorch
+training, Python orchestration); how CUDA versions interact (driver ≥ runtime; Blackwell =
+sm_120 = CUDA 12.8+); and what bf16 throughput the GPU actually gives you, which bounds every
+later estimate.
 
 ### Exit criteria
 - `check_env.py` passes, with a bf16 matmul throughput figure noted in the JOURNAL.
@@ -108,12 +114,12 @@ sanity-check players: random and pure MCTS with random rollouts.
 
 | # | Milestone | Teaches | Code |
 |---|---|---|---|
-| 1.1 | Rules wrapper + perft | Rust ownership/borrowing, `Vec`, tests; what perft is | `board.rs`, `perft.rs`, `tests/perft.rs` |
+| 1.1 | Rules wrapper + perft | What perft is and why it is the ground truth for move generation | `board.rs`, `perft.rs`, `tests/perft.rs` |
 | 1.2 | Repetitions, outcomes, UCI conversion | Zobrist hashing, draw rules, castling edge cases | `board.rs` |
 | 1.3 | Board → planes encoding | Bitboards, bit tricks, the mirrored perspective | `encode.rs` |
-| 1.4 | Move ↔ policy index | Enumerating move geometry, lookup tables, `OnceLock` | `policy_map.rs` |
-| 1.5 | MCTS on tic-tac-toe | UCT/PUCT, arena trees in Rust, perspective flipping | `cz-mcts/search.rs`, `tests/tictactoe.rs` |
-| 1.6 | Pure MCTS for chess + PyO3 | Rollout evaluator, `Game` for chess, Python bindings | `evaluator.rs`, `cz-py` |
+| 1.4 | Move ↔ policy index | How a policy head represents chess moves (the 1858-move space) | `policy_map.rs` |
+| 1.5 | MCTS on tic-tac-toe | UCT/PUCT, exploration vs exploitation, perspective flipping | `cz-mcts/search.rs`, `tests/tictactoe.rs` |
+| 1.6 | Pure MCTS for chess + PyO3 | Why random rollouts are weak in chess, and what a value network replaces | `evaluator.rs`, `cz-py` |
 
 ### Tasks
 - [ ] 1.1 Implement `perft`. Run `cargo test -p cz-chess --release -- --include-ignored phase1_perft`.
@@ -133,8 +139,9 @@ sanity-check players: random and pure MCTS with random rollouts.
       `cz-movegen` crate and check it against cozy-chess with the same perft suite.
 
 ### You will learn
-Rust fundamentals in a real setting; how chess engines represent boards (bitboards); why perft
-exists; MCTS from first principles, before any neural network is involved; how Python calls Rust.
+How chess engines represent boards (bitboards) and verify move generation (perft); the
+repetition and draw rules an engine must get exactly right; how moves become a fixed-size
+policy vector; MCTS from first principles, before any neural network is involved.
 
 ### Exit criteria
 - The perft suite (6 positions, depth 4–5) passes in release mode, in < 10 s.
@@ -164,12 +171,12 @@ is about **correctness, not strength**.
 
 | # | Milestone | Teaches |
 |---|---|---|
-| 2.1 | PyTorch basics: tiny transformer forward/backward on random data | tensors, `nn.Module`, autocast, optimisers |
+| 2.1 | Tiny transformer forward/backward on random data | attention, policy/value heads, autocast, optimisers, overfitting as a test |
 | 2.2 | *(Optional, recommended)* AlphaZero on tic-tac-toe | the loop on a game that trains in minutes |
 | 2.3 | Self-play driver for chess (design A) | batching across games, the data format |
 | 2.4 | Replay buffer + loss + trainer + checkpoints | supervised learning from self-generated data |
 | 2.5 | Matches and gating | measuring strength statistically |
-| 2.6 | `chesszero loop` with resume | long-running, crash-safe processes |
+| 2.6 | `chesszero loop` with resume | the generation lifecycle and what state an RL run must keep |
 
 ### Tasks
 - [ ] 2.1 Implement `ChessTransformer` (start with `nn.TransformerEncoderLayer`,
@@ -189,8 +196,8 @@ is about **correctness, not strength**.
       the GPU for ~10 generations (one or two evenings of GPU time).
 
 ### You will learn
-PyTorch from the ground up, the AlphaZero algorithm end to end, and how to tell whether an RL
-system is learning (loss curves are not enough: matches are).
+PyTorch and transformers from the ground up, the AlphaZero algorithm end to end, and how to
+tell whether an RL system is learning (loss curves are not enough: matches are).
 
 ### Exit criteria
 - `CHESSZERO_PHASE=2 pytest` passes, including `unpack_planes` vs Rust consistency.
@@ -236,8 +243,9 @@ system is learning (loss curves are not enough: matches are).
 - [ ] **Update FEASIBILITY.md** "Measured" columns and the time-to-target estimates.
 
 ### You will learn
-Profiling across languages; the CPU/GPU pipeline; why "GPU 100% busy" is the goal and how far
-you can get from it; Amdahl's law in practice.
+Where the time goes in self-play RL (search vs inference vs glue); batched leaf evaluation and
+virtual loss; why "GPU 100% busy" is the goal; and how KataGo's tricks (PCR, resign, tree
+reuse) buy training signal per GPU-hour.
 
 ### Exit criteria
 - The benchmark table is filled in FEASIBILITY.md with measured numbers for ≥ 2 model sizes.

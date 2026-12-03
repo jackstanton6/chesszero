@@ -6,8 +6,13 @@ opening books and no engine evaluations. The goal for v1 is **club strength (abo
 1800–2200 Elo)** on a single home GPU. It ships with a desktop app where you can play
 against any stage of its training and watch it think.
 
-> **Status: Phase 0. Scaffold only.** The repository layout, documentation, interfaces and
-> tests are in place. Nothing has been trained yet. Follow [docs/PLAN.md](docs/PLAN.md).
+> **Status: Phase 0 wrapping up; Phase 1 next.** The repository layout, documentation,
+> interfaces and tests are in place. Nothing has been trained yet. Follow [docs/PLAN.md](docs/PLAN.md).
+
+**Why this project exists.** It is a learning project for someone already fluent in Rust and
+Python. The point is to understand **machine learning** (self-play reinforcement learning,
+transformers, training at scale) and **how chess engines work** (move generation, search,
+rating), by building one end to end.
 
 ---
 
@@ -86,7 +91,7 @@ chesszero/
 ├── configs/                 YAML experiment configs (debug, tiny, small, medium, resnet)
 ├── scripts/                 check_env.py (Phase 0), bench_selfplay.py (Phase 3)
 ├── app/                     Tauri desktop app (generated in Phase 5)
-├── docs/                    PLAN, ARCHITECTURE, FEASIBILITY, LEARNING, GLOSSARY
+├── docs/                    PLAN, ARCHITECTURE, FEASIBILITY, GLOSSARY
 └── .github/workflows/ci.yml Rust fmt/clippy/test + Python ruff/pytest
 ```
 
@@ -133,17 +138,16 @@ tensorboard --logdir runs/small-v1/tb                                     # (Pha
 
 | Phase | What you build | What you learn | Rough time (hobby pace) |
 |---|---|---|---|
-| 0 Foundations | toolchain, CI, environment check | Rust/Python tooling, CUDA on Blackwell | 1–2 weeks |
-| 1 Chess core | perft-correct rules, encodings, PyO3, MCTS with random rollouts | Rust, bitboards, MCTS | 4–6 weeks |
+| 0 Foundations | toolchain, CI, environment check | the AlphaZero loop at a glance, CUDA on Blackwell | 1–2 weeks |
+| 1 Chess core | perft-correct rules, encodings, PyO3, MCTS with random rollouts | bitboards, perft, move encoding, MCTS | 4–6 weeks |
 | 2 Tiny loop | network, self-play, training, gating on a toy budget | PyTorch, the AlphaZero loop | 4–6 weeks |
-| 3 Throughput | batched search, profiling, games/hour benchmark | performance engineering | 2–4 weeks |
+| 3 Throughput | batched search, profiling, games/hour benchmark | batched MCTS, virtual loss, KataGo efficiency tricks | 2–4 weeks |
 | 4 Real run | small transformer at scale, ladder, transformer-vs-ResNet decision | running RL experiments | 6–12 weeks (mostly GPU time) |
 | 5 Desktop app | board, eval displays, thinking panel, versions, progress page | Tauri, Svelte, ONNX Runtime | 4–8 weeks (overlaps Phase 4) |
 | 6 Release | safetensors/ONNX, Hugging Face card, installers, write-up | releasing ML artefacts | 1–2 weeks |
 
 Details, exit criteria and risks: [docs/PLAN.md](docs/PLAN.md). Honest numbers:
 [docs/FEASIBILITY.md](docs/FEASIBILITY.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-What to read when: [docs/LEARNING.md](docs/LEARNING.md).
 
 **Out of scope for v1:** UCI engine binary, Lichess bot, pip package, alpha-beta search,
 supervised pre-training, cloud or distributed training.
