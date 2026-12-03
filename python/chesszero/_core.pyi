@@ -11,6 +11,9 @@ POLICY_MAP_VERSION: int
 
 def legal_moves(fen: str) -> list[str]: ...
 def perft(fen: str, depth: int) -> int: ...
+def encode_fen(fen: str) -> npt.NDArray[np.float32]:
+    """Input planes of shape (22, 8, 8), side-to-move view (ARCHITECTURE section 6)."""
+
 def q_to_centipawns(q: float) -> int: ...
 
 class SelfPlayManager:

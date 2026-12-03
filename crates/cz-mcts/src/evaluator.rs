@@ -51,10 +51,36 @@ pub struct RolloutEvaluator<R> {
 }
 
 impl<G: Game, R: rand::Rng> Evaluator<G> for RolloutEvaluator<R> {
-    /// TODO(phase1): for each position, play uniformly random moves until
-    /// `terminal()` (or `max_plies`), then convert the result back to the starting
-    /// side-to-move's view (flip once per ply played).
+    /// For each position, play uniformly random moves until `terminal()` (or
+    /// `max_plies`, scored as a draw), then convert the result back to the starting
+    /// side-to-move's view: flip once per ply played.
     fn evaluate(&mut self, positions: &[G]) -> Vec<Evaluation> {
-        todo!("phase1: random rollouts")
+        positions
+            .iter()
+            .map(|start| {
+                let n = start.legal_moves().len().max(1);
+                let mut game = start.clone();
+                let mut plies = 0;
+                let result = loop {
+                    if let Some(wdl) = game.terminal() {
+                        break wdl;
+                    }
+                    if plies >= self.max_plies {
+                        break Wdl::DRAW;
+                    }
+                    let moves = game.legal_moves();
+                    game.play(moves[self.rng.random_range(0..moves.len())]);
+                    plies += 1;
+                };
+                Evaluation {
+                    priors: vec![1.0 / n as f32; n],
+                    wdl: if plies % 2 == 0 {
+                        result
+                    } else {
+                        result.flip()
+                    },
+                }
+            })
+            .collect()
     }
 }

@@ -10,3 +10,6 @@ rust-version.workspace = true
 cozy-chess.workspace = true
 cz-mcts.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

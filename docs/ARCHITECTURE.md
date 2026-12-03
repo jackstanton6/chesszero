@@ -175,6 +175,7 @@ of wall time in Python glue after the A upgrades. The app needs `OrtBackend` any
 | `NUM_PLANES`, `POLICY_SIZE`, `ENCODING_VERSION`, `POLICY_MAP_VERSION`, `__version__` | constants | tested against `chesszero.constants` |
 | `legal_moves(fen)` | `-> list[str]` | standard UCI (`e1g1`, `e7e8q`) |
 | `perft(fen, depth)` | `-> int` | |
+| `encode_fen(fen)` | `-> ndarray[float32] (22,8,8)` | the input planes of §6; used to test Python's `unpack_planes` |
 | `q_to_centipawns(q)` | `-> int` | same formula as the app |
 | `SelfPlayManager(seed, concurrent_games, sims_full, sims_fast, p_full, max_plies)` | class | Phase 2: accepts the full config as a dict |
 | `.prepare_batch()` | `-> ndarray[float32] (n,22,8,8)` | |
@@ -231,7 +232,7 @@ left-right symmetric.
 | 13 | current position occurred ≥ 2 times before | all 0 / all 1 |
 | 14, 15 | we can castle king-side / queen-side | all 0 / all 1 |
 | 16, 17 | they can castle king-side / queen-side | all 0 / all 1 |
-| 18 | en-passant target square | one-hot |
+| 18 | en-passant target square, only if an en-passant capture is legal | one-hot |
 | 19 | rule-50 halfmove clock / 100 | constant in [0, 1+] |
 | 20 | side to move is Black | all 0 / all 1 |
 | 21 | ones | all 1 (lets convolutions detect the board edge) |

@@ -7,11 +7,13 @@
 //! Design rule: **one Python call per batch, never per node.** Python never walks the
 //! search tree; it only sees whole batches of planes going out and logits coming back.
 
-use numpy::{IntoPyArray, PyArray4, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    IntoPyArray, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use cz_chess::{NUM_PLANES, POLICY_SIZE, Position};
+use cz_chess::{EncodedPosition, NUM_PLANES, POLICY_SIZE, Position};
 use cz_mcts::SearchConfig;
 use cz_selfplay::{SelfPlayConfig, SelfPlayManager};
 
@@ -31,6 +33,16 @@ fn legal_moves(fen: &str) -> PyResult<Vec<String>> {
 fn perft(fen: &str, depth: u32) -> PyResult<u64> {
     let pos = Position::from_fen(fen).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(cz_chess::perft::perft(&pos, depth))
+}
+
+/// Network input planes of a FEN position: float32 array of shape `(22, 8, 8)`,
+/// laid out as `planes[c, rank, file]` from the side-to-move's view.
+#[pyfunction]
+fn encode_fen<'py>(py: Python<'py>, fen: &str) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let pos = Position::from_fen(fen).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let mut planes = vec![0.0f32; NUM_PLANES * 64];
+    EncodedPosition::from_position(&pos).write_planes(&mut planes);
+    planes.into_pyarray(py).reshape([NUM_PLANES, 8, 8])
 }
 
 /// WDL expected score `Q = W - L` to centipawns (same formula as the app).
@@ -132,6 +144,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(legal_moves, m)?)?;
     m.add_function(wrap_pyfunction!(perft, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_fen, m)?)?;
     m.add_function(wrap_pyfunction!(q_to_centipawns, m)?)?;
     m.add_class::<PySelfPlayManager>()?;
     Ok(())

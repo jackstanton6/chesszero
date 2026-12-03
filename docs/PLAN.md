@@ -122,18 +122,19 @@ sanity-check players: random and pure MCTS with random rollouts.
 | 1.6 | Pure MCTS for chess + PyO3 | Why random rollouts are weak in chess, and what a value network replaces | `evaluator.rs`, `cz-py` |
 
 ### Tasks
-- [ ] 1.1 Implement `perft`. Run `cargo test -p cz-chess --release -- --include-ignored phase1_perft`.
-- [ ] 1.2 Implement `repetitions`, `outcome`, `to_uci`, `parse_uci` (watch cozy-chess's
+- [x] 1.1 Implement `perft`. Run `cargo test -p cz-chess --release -- --include-ignored phase1_perft`.
+- [x] 1.2 Implement `repetitions`, `outcome`, `to_uci`, `parse_uci` (watch cozy-chess's
       king-takes-rook castling).
-- [ ] 1.3 Implement `EncodedPosition::from_position` and `write_planes`. Add a test that
+- [x] 1.3 Implement `EncodedPosition::from_position` and `write_planes`. Add a test that
       the all-ones plane is all ones and that piece planes contain exactly 32 bits at startpos.
-- [ ] 1.4 Generate the 1858 table. Tests: bijection; every legal move in perft positions up to
+- [x] 1.4 Generate the 1858 table. Tests: bijection; every legal move in perft positions up to
       depth 3 maps to `Some(index)`; side-to-move mirroring round-trips.
-- [ ] 1.5 Implement `select_leaf`, `apply`, `root_visits`; make both tic-tac-toe tests pass;
+- [x] 1.5 Implement `select_leaf`, `apply`, `root_visits`; make both tic-tac-toe tests pass;
       add "MCTS never loses to random over 200 tic-tac-toe games".
-- [ ] 1.6 Implement `RolloutEvaluator`; write `scripts/play_pure_mcts.py` (or a Rust example)
+- [x] 1.6 Implement `RolloutEvaluator`; write `scripts/play_pure_mcts.py` (or a Rust example)
       in which pure MCTS (1000 rollouts/move) plays a random mover for 100 games.
-- [ ] Expose `legal_moves`, `perft` and an `encode_fen` helper in `_core`;
+      (Done as `cargo run --release -p cz-chess --example pure_mcts`: +99 =1 -0, 99.5%.)
+- [x] Expose `legal_moves`, `perft` and an `encode_fen` helper in `_core`;
       `CHESSZERO_PHASE=1 pytest` passes.
 - [ ] *Optional side quest:* write your own magic- or PEXT-bitboard move generator in a
       `cz-movegen` crate and check it against cozy-chess with the same perft suite.

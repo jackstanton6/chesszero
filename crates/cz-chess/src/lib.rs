@@ -23,6 +23,8 @@ pub mod encode;
 mod game_impl;
 pub mod perft;
 pub mod policy_map;
+#[cfg(test)]
+mod test_util;
 
 pub use board::{ChessError, DrawReason, Outcome, Position};
 pub use encode::{EncodedPosition, NUM_PLANES};

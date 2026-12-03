@@ -9,9 +9,44 @@ use crate::Position;
 
 /// Number of leaf positions after exactly `depth` plies from `pos`.
 ///
-/// TODO(phase1): recursive implementation: depth 0 -> 1; otherwise sum `perft` over
-/// `pos.legal_moves()` applied to a clone. (Optimisation, optional: at depth 1 return
-/// the move count directly; this "bulk counting" is ~20x faster.)
+/// Uses *bulk counting*: at depth 1 we return the number of legal moves instead of
+/// playing each one and counting depth-0 leaves. The answer is identical (each legal
+/// move leads to exactly one leaf) and it skips the most numerous layer of the tree.
 pub fn perft(pos: &Position, depth: u32) -> u64 {
-    todo!("phase1: perft")
+    match depth {
+        0 => 1,
+        1 => count_moves(pos),
+        _ => pos
+            .legal_moves()
+            .into_iter()
+            .map(|mv| {
+                let mut child = pos.clone();
+                child.play(mv).expect("generated moves are legal");
+                perft(&child, depth - 1)
+            })
+            .sum(),
+    }
+}
+
+/// Legal-move count without allocating (`PieceMoves::len` expands promotions to 4).
+fn count_moves(pos: &Position) -> u64 {
+    let mut n = 0;
+    pos.board().generate_moves(|moves| {
+        n += moves.len() as u64;
+        false
+    });
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_zero_and_one() {
+        let pos = Position::startpos();
+        assert_eq!(perft(&pos, 0), 1);
+        assert_eq!(perft(&pos, 1), 20);
+        assert_eq!(perft(&pos, 2), 400);
+    }
 }

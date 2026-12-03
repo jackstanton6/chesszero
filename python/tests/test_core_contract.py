@@ -1,5 +1,6 @@
 """The Rust extension and the Python package must agree on every shared constant."""
 
+import numpy as np
 import pytest
 
 import chesszero
@@ -40,3 +41,29 @@ def test_perft_through_python() -> None:
 def test_legal_moves_in_uci() -> None:
     moves = core.legal_moves("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")
     assert "e1g1" in moves and "e1c1" in moves
+
+
+@pytest.mark.phase(1)
+def test_illegal_fen_raises() -> None:
+    with pytest.raises(ValueError):
+        core.legal_moves("not a fen")
+
+
+@pytest.mark.phase(1)
+def test_encode_fen_startpos() -> None:
+    planes = core.encode_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+    assert planes.shape == (constants.NUM_PLANES, 8, 8)
+    assert planes.dtype == np.float32
+    assert planes[:12].sum() == 32  # one bit per piece
+    assert planes[0, 1].sum() == 8  # our pawns on rank 2 (planes[c, rank, file])
+    assert planes[5, 0, 4] == 1  # our king on e1
+    assert (planes[21] == 1).all()  # the all-ones plane
+    assert (planes[20] == 0).all()  # white to move
+
+
+@pytest.mark.phase(1)
+def test_encode_fen_mirrors_for_black() -> None:
+    after_e4 = core.encode_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
+    mirror = core.encode_fen("rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+    np.testing.assert_array_equal(after_e4[:20], mirror[:20])
+    assert (after_e4[20] == 1).all() and (mirror[20] == 0).all()

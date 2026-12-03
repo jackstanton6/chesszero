@@ -20,6 +20,10 @@
 /// Number of policy outputs. Must match `chesszero.POLICY_SIZE` in Python.
 pub const POLICY_SIZE: usize = 1858;
 
+use std::sync::OnceLock;
+
+use cozy_chess::Piece;
+
 /// Version of the move ordering. Bump if the ordering changes.
 pub const POLICY_MAP_VERSION: u32 = 1;
 
@@ -39,27 +43,171 @@ pub enum UnderPromotion {
     Rook,
 }
 
-/// Index of `mv` in the policy vector, or `None` if it is not representable
-/// (that would be a bug: every legal chess move must be representable).
-///
-/// TODO(phase1): build a lookup table once (e.g. `std::sync::OnceLock`) mapping
-/// `(from, to, promo)` -> index, and its inverse `Vec<RelMove>` for [`index_to_move`].
-pub fn move_to_index(mv: RelMove) -> Option<usize> {
-    todo!("phase1: generate the 1858-move table")
+/// Queen directions as (file step, rank step): N, NE, E, SE, S, SW, W, NW.
+const QUEEN_DIRS: [(i8, i8); 8] = [
+    (0, 1),
+    (1, 1),
+    (1, 0),
+    (1, -1),
+    (0, -1),
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+];
+
+/// Knight jumps, clockwise starting from "up one file right".
+const KNIGHT_JUMPS: [(i8, i8); 8] = [
+    (1, 2),
+    (2, 1),
+    (2, -1),
+    (1, -2),
+    (-1, -2),
+    (-2, -1),
+    (-2, 1),
+    (-1, 2),
+];
+
+const UNDER_PROMOTIONS: [UnderPromotion; 3] = [
+    UnderPromotion::Knight,
+    UnderPromotion::Bishop,
+    UnderPromotion::Rook,
+];
+
+const NONE: u16 = u16::MAX;
+
+/// The generated table and its two inverse lookups.
+struct Table {
+    /// Index -> move.
+    moves: Vec<RelMove>,
+    /// `from * 64 + to` -> index for plain moves (and queen promotions).
+    plain: [u16; 64 * 64],
+    /// `from_file * 9 + (to_file - from_file + 1) * 3 + piece` -> index for
+    /// under-promotions from rank 7 to rank 8.
+    promo: [u16; 8 * 9],
 }
 
-/// The move at policy index `idx` (side-to-move frame).
+fn square(file: i8, rank: i8) -> Option<u8> {
+    ((0..8).contains(&file) && (0..8).contains(&rank)).then(|| (rank * 8 + file) as u8)
+}
+
+fn promo_slot(from: u8, to: u8, piece: UnderPromotion) -> Option<usize> {
+    let (from_file, to_file) = ((from % 8) as i8, (to % 8) as i8);
+    let df = to_file - from_file;
+    let ok = from / 8 == 6 && to / 8 == 7 && df.abs() <= 1;
+    let piece = UNDER_PROMOTIONS.iter().position(|&p| p == piece)?;
+    ok.then(|| from_file as usize * 9 + (df + 1) as usize * 3 + piece)
+}
+
+fn build_table() -> Table {
+    let mut moves = Vec::with_capacity(POLICY_SIZE);
+    for from in 0..64u8 {
+        let (file, rank) = ((from % 8) as i8, (from / 8) as i8);
+        for (df, dr) in QUEEN_DIRS {
+            for dist in 1..8 {
+                match square(file + df * dist, rank + dr * dist) {
+                    Some(to) => moves.push(RelMove {
+                        from,
+                        to,
+                        promo: None,
+                    }),
+                    None => break,
+                }
+            }
+        }
+        for (df, dr) in KNIGHT_JUMPS {
+            if let Some(to) = square(file + df, rank + dr) {
+                moves.push(RelMove {
+                    from,
+                    to,
+                    promo: None,
+                });
+            }
+        }
+    }
+    for from in 48..56u8 {
+        let file = (from % 8) as i8;
+        // Straight first, then capture left, then capture right.
+        for df in [0, -1, 1] {
+            if let Some(to) = square(file + df, 7) {
+                for piece in UNDER_PROMOTIONS {
+                    moves.push(RelMove {
+                        from,
+                        to,
+                        promo: Some(piece),
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(moves.len(), POLICY_SIZE, "policy table size");
+
+    let mut plain = [NONE; 64 * 64];
+    let mut promo = [NONE; 8 * 9];
+    for (idx, mv) in moves.iter().enumerate() {
+        match mv.promo {
+            None => plain[mv.from as usize * 64 + mv.to as usize] = idx as u16,
+            Some(p) => promo[promo_slot(mv.from, mv.to, p).expect("valid slot")] = idx as u16,
+        }
+    }
+    Table {
+        moves,
+        plain,
+        promo,
+    }
+}
+
+fn table() -> &'static Table {
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    TABLE.get_or_init(build_table)
+}
+
+/// Index of `mv` in the policy vector, or `None` if it is not representable
+/// (that would be a bug: every legal chess move must be representable).
+pub fn move_to_index(mv: RelMove) -> Option<usize> {
+    if mv.from >= 64 || mv.to >= 64 {
+        return None;
+    }
+    let t = table();
+    let idx = match mv.promo {
+        None => t.plain[mv.from as usize * 64 + mv.to as usize],
+        Some(p) => t.promo[promo_slot(mv.from, mv.to, p)?],
+    };
+    (idx != NONE).then_some(idx as usize)
+}
+
+/// The move at policy index `idx` (side-to-move frame). Panics if `idx >= POLICY_SIZE`.
 pub fn index_to_move(idx: usize) -> RelMove {
-    todo!("phase1: inverse lookup")
+    table().moves[idx]
 }
 
 /// Convert a legal move of `pos` into the side-to-move frame (mirror squares with
 /// `sq ^ 56` when black is to move; castling as king-two-squares; queen promotion as
 /// a plain move).
-///
-/// TODO(phase1)
 pub fn relative_move(pos: &crate::Position, mv: cozy_chess::Move) -> RelMove {
-    todo!("phase1: absolute -> side-to-move frame")
+    let mv = pos.to_standard(mv);
+    let flip = if pos.side_to_move() == cozy_chess::Color::Black {
+        56
+    } else {
+        0
+    };
+    let promo = match mv.promotion {
+        Some(Piece::Knight) => Some(UnderPromotion::Knight),
+        Some(Piece::Bishop) => Some(UnderPromotion::Bishop),
+        Some(Piece::Rook) => Some(UnderPromotion::Rook),
+        _ => None, // no promotion, or queen promotion (the plain from->to entry)
+    };
+    RelMove {
+        from: mv.from as u8 ^ flip,
+        to: mv.to as u8 ^ flip,
+        promo,
+    }
+}
+
+/// Policy index of a legal move of `pos`. Panics if the move is not representable,
+/// which would be a bug in the table.
+pub fn policy_index(pos: &crate::Position, mv: cozy_chess::Move) -> usize {
+    let rel = relative_move(pos, mv);
+    move_to_index(rel).unwrap_or_else(|| panic!("move {rel:?} has no policy index"))
 }
 
 /// Priors over `pos.legal_moves()` (same order) from a full 1858-entry logit vector:
@@ -74,10 +222,12 @@ pub fn legal_move_priors(pos: &crate::Position, logits: &[f32], softmax_temp: f3
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::Position;
 
     #[test]
-    #[ignore = "phase1: implement the policy table"]
     fn phase1_table_is_a_bijection() {
         for idx in 0..POLICY_SIZE {
             assert_eq!(move_to_index(index_to_move(idx)), Some(idx));
@@ -85,7 +235,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "phase1: implement the policy table"]
     fn phase1_e2e4_is_representable() {
         // e2 = 12, e4 = 28
         let mv = RelMove {
@@ -94,5 +243,140 @@ mod tests {
             promo: None,
         };
         assert!(move_to_index(mv).is_some());
+    }
+
+    #[test]
+    fn phase1_table_layout() {
+        // 1456 queen-like + 336 knight + 66 under-promotions.
+        let promos = (0..POLICY_SIZE)
+            .filter(|&i| index_to_move(i).promo.is_some())
+            .count();
+        assert_eq!(promos, 66);
+        // Frozen ordering: a1's first entries are a2, a3, ... (north), and the last
+        // entry is h7 -> h8 promoting to a rook.
+        assert_eq!(
+            index_to_move(0),
+            RelMove {
+                from: 0,
+                to: 8,
+                promo: None
+            }
+        );
+        assert_eq!(
+            index_to_move(1),
+            RelMove {
+                from: 0,
+                to: 16,
+                promo: None
+            }
+        );
+        assert_eq!(
+            index_to_move(POLICY_SIZE - 1),
+            RelMove {
+                from: 55,
+                to: 62,
+                promo: Some(UnderPromotion::Rook)
+            }
+        );
+        // Impossible moves are rejected.
+        assert_eq!(
+            move_to_index(RelMove {
+                from: 0,
+                to: 0,
+                promo: None
+            }),
+            None
+        );
+        assert_eq!(
+            move_to_index(RelMove {
+                from: 0,
+                to: 15, // a1 -> h2: neither a queen nor a knight move
+                promo: None
+            }),
+            None
+        );
+        let bad_promo = RelMove {
+            from: 12,
+            to: 20,
+            promo: Some(UnderPromotion::Knight),
+        };
+        assert_eq!(move_to_index(bad_promo), None);
+    }
+
+    /// Visit every position up to `depth` plies from `pos`.
+    fn walk(pos: &Position, depth: u32, f: &mut impl FnMut(&Position)) {
+        f(pos);
+        if depth == 0 {
+            return;
+        }
+        for mv in pos.legal_moves() {
+            let mut child = pos.clone();
+            child.play(mv).unwrap();
+            walk(&child, depth - 1, f);
+        }
+    }
+
+    #[test]
+    fn phase1_every_legal_move_is_representable_and_distinct() {
+        let mut positions = 0;
+        for fen in crate::test_util::PERFT_FENS {
+            walk(&Position::from_fen(fen).unwrap(), 3, &mut |pos| {
+                positions += 1;
+                let mut seen = HashSet::new();
+                for mv in pos.legal_moves() {
+                    let idx = move_to_index(relative_move(pos, mv))
+                        .unwrap_or_else(|| panic!("{} in {}", pos.to_uci(mv), pos.fen()));
+                    assert!(seen.insert(idx), "two moves share index {idx}");
+                }
+            });
+        }
+        assert!(positions > 100_000);
+    }
+
+    #[test]
+    fn phase1_mirrored_positions_have_identical_policy_moves() {
+        for fen in crate::test_util::PERFT_FENS {
+            let a = Position::from_fen(fen).unwrap();
+            let b = Position::from_fen(&crate::test_util::mirror_fen(fen)).unwrap();
+            let set = |p: &Position| -> HashSet<usize> {
+                p.legal_moves()
+                    .iter()
+                    .map(|&m| policy_index(p, m))
+                    .collect()
+            };
+            assert_eq!(set(&a), set(&b), "{fen}");
+        }
+    }
+
+    #[test]
+    fn phase1_relative_move_handles_castling_and_promotion() {
+        let pos = Position::from_fen("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1").unwrap();
+        let castle = pos.parse_uci("e8g8").unwrap();
+        // e8 = 60 -> 4, g8 = 62 -> 6 after mirroring.
+        assert_eq!(
+            relative_move(&pos, castle),
+            RelMove {
+                from: 4,
+                to: 6,
+                promo: None
+            }
+        );
+
+        let pos = Position::from_fen("8/8/8/8/8/k7/4p3/K7 b - - 0 1").unwrap();
+        let queen = pos.parse_uci("e2e1q").unwrap();
+        let knight = pos.parse_uci("e2e1n").unwrap();
+        // e2 = 12 -> e7 = 52, e1 = 4 -> e8 = 60.
+        assert_eq!(
+            relative_move(&pos, queen),
+            RelMove {
+                from: 52,
+                to: 60,
+                promo: None
+            }
+        );
+        assert_eq!(
+            relative_move(&pos, knight).promo,
+            Some(UnderPromotion::Knight)
+        );
     }
 }

@@ -33,13 +33,12 @@ const CASES: &[(&str, &str, &[u64])] = &[
     ),
     (
         "position6",
-        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P3/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
         &[46, 2_079, 89_890, 3_894_594],
     ),
 ];
 
 #[test]
-#[ignore = "phase1: implement perft()"]
 fn phase1_perft_suite() {
     for (name, fen, counts) in CASES {
         let pos = Position::from_fen(fen).unwrap();
