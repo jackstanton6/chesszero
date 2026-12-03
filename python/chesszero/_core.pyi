@@ -33,7 +33,7 @@ class SelfPlayManager:
         """Any field of cz_selfplay::SelfPlayConfig (concurrent_games, sims_full,
         sims_fast, p_full, temperature, temperature_plies, random_opening_plies,
         random_opening_min_plies, paired_openings, max_games, target_batch, max_plies,
-        policy_softmax_temp, resign_enabled, resign_threshold, resign_disabled_fraction)
+        tree_reuse, policy_softmax_temp, resign_enabled, resign_threshold, resign_disabled_fraction)
         or cz_mcts::SearchConfig (cpuct_init, cpuct_base, fpu_reduction,
         root_fpu_reduction, dirichlet_alpha, dirichlet_epsilon, max_leaves_per_tree).
         Unknown names raise
@@ -56,7 +56,8 @@ class SelfPlayManager:
         policy_offsets, policy_index, policy_prob, result, root_wdl, plies_left; probs and
         root_wdl as float32) plus game_index, moves_uci, moves_san, result_str,
         termination, resigned, resign_disabled, would_have_resigned,
-        random_opening_plies."""
+        random_opening_plies, fresh_sims and searches (fresh_sims / searches = the
+        simulations actually searched per move, reused visits excluded)."""
 
 class PositionSearch:
     """One noise-free search per FEN, batched like SelfPlayManager (test suites, analysis)."""

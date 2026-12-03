@@ -44,6 +44,11 @@ pub struct GameRecord {
     pub would_have_resigned: Option<char>,
     /// Number of uniformly random opening plies played.
     pub random_opening_plies: u32,
+    /// Simulations budgeted afresh over the game (reused visits excluded; a search
+    /// that ended early on a terminal leaf still counts its full budget) and the number
+    /// of searches. `fresh_sims / searches` is the real cost per move.
+    pub fresh_sims: u64,
+    pub searches: u32,
     /// Samples from full-search moves only.
     pub samples: Vec<TrainingSample>,
 }

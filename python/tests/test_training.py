@@ -218,6 +218,7 @@ def test_loop_resumes_mid_stage_and_honours_pause(tmp_path: Path) -> None:
     write_state(run_dir, state)
     (run_dir / "PAUSE").touch()
     assert run_loop(cfg, max_generations=2) == state, "PAUSE stops before any stage"
+    assert state["stage"] == "train" and "resign_threshold" in state
     (run_dir / "PAUSE").unlink()
     state = run_loop(cfg, max_generations=2)
     assert state["generation"] == 2 and state["stage"] == "selfplay"

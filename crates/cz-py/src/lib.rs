@@ -118,6 +118,7 @@ impl PySelfPlayManager {
                     "resign_threshold" => cfg.resign_threshold = value.extract()?,
                     "resign_disabled_fraction" => cfg.resign_disabled_fraction = value.extract()?,
                     "policy_softmax_temp" => cfg.policy_softmax_temp = value.extract()?,
+                    "tree_reuse" => cfg.tree_reuse = value.extract()?,
                     other => {
                         return Err(PyValueError::new_err(format!(
                             "unknown SelfPlayManager setting {other:?}"
@@ -473,6 +474,8 @@ fn game_to_dict<'py>(py: Python<'py>, g: GameRecord) -> PyResult<Bound<'py, PyDi
         g.would_have_resigned.map(|c| c.to_string()),
     )?;
     d.set_item("random_opening_plies", g.random_opening_plies)?;
+    d.set_item("fresh_sims", g.fresh_sims)?;
+    d.set_item("searches", g.searches)?;
     Ok(d)
 }
 

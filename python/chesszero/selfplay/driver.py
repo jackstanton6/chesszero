@@ -65,6 +65,7 @@ def manager_settings(cfg: Config) -> dict[str, Any]:
         "random_opening_plies": sp.random_opening_plies,
         "max_plies": sp.max_plies,
         "policy_softmax_temp": sp.policy_softmax_temp,
+        "tree_reuse": sp.tree_reuse,
         "resign_enabled": False,  # switched on per generation by run_selfplay_generation
         "resign_threshold": sp.resign.threshold,
         "resign_disabled_fraction": sp.resign.disabled_fraction,
@@ -242,12 +243,37 @@ class SelfPlayStats:
     results: Counter[str] = field(default_factory=Counter)  # "1-0" / "0-1" / "1/2-1/2"
     terminations: Counter[str] = field(default_factory=Counter)
     stopped: bool = False
+    fresh_sims: int = 0  # simulations searched afresh (reused visits excluded)
+    searches: int = 0
+    # Resign-disabled games in which resignation would have triggered, and how many of
+    # those the would-be resigner did not actually lose (false positives).
+    resign_checks: int = 0
+    resign_false_positives: int = 0
+
+    @property
+    def resign_false_positive_rate(self) -> float | None:
+        return self.resign_false_positives / self.resign_checks if self.resign_checks else None
+
+    def record(self, game: dict[str, Any]) -> None:
+        self.games += 1
+        self.samples += len(game["result"])
+        self.plies += len(game["moves_uci"])
+        self.results[game["result_str"]] += 1
+        self.terminations[game["termination"]] += 1
+        self.fresh_sims += int(game.get("fresh_sims", 0))
+        self.searches += int(game.get("searches", 0))
+        side = game["would_have_resigned"]
+        if game["resign_disabled"] and side:
+            self.resign_checks += 1
+            lost = "0-1" if side == "w" else "1-0"
+            self.resign_false_positives += game["result_str"] != lost
 
     def summary(self) -> str:
         g = max(self.games, 1)
+        sims = f"{self.fresh_sims / self.searches:.0f} sims/move, " if self.searches else ""
         return (
             f"{self.games} games, {self.samples} samples, "
-            f"avg {self.plies / g:.0f} plies, "
+            f"avg {self.plies / g:.0f} plies, {sims}"
             f"W/D/L(white) {self.results['1-0']}/{self.results['1/2-1/2']}/{self.results['0-1']}, "
             f"{self.positions_evaluated / max(self.seconds, 1e-9):.0f} evals/s, "
             f"{3600 * self.games / max(self.seconds, 1e-9):.0f} games/h"
@@ -262,6 +288,8 @@ def run_selfplay_generation(
     *,
     progress_every_s: float = 30.0,
     should_stop: Callable[[], bool] | None = None,
+    resign_threshold: float | None = None,
+    timings: dict[str, float] | None = None,
 ) -> SelfPlayStats:
     """Play ``cfg.selfplay.games_per_generation`` games with ``model`` and write chunks
     to ``out_dir/gen_<generation:05d>/``. Resumable: games already written count.
@@ -289,6 +317,8 @@ def run_selfplay_generation(
     settings = manager_settings(cfg)
     settings["concurrent_games"] = per_manager
     settings["resign_enabled"] = generation >= cfg.selfplay.resign.enabled_from_generation
+    if resign_threshold is not None:
+        settings["resign_threshold"] = resign_threshold
     base_seed = selfplay_seed(cfg, generation, done)
     managers = [
         _core.SelfPlayManager((base_seed + 7919 * j) % 2**63, **settings)
@@ -311,11 +341,7 @@ def run_selfplay_generation(
             if written() >= target:
                 break
             writer.add(game)
-            stats.games += 1
-            stats.samples += len(game["result"])
-            stats.plies += len(game["moves_uci"])
-            stats.results[game["result_str"]] += 1
-            stats.terminations[game["termination"]] += 1
+            stats.record(game)
         now = time.perf_counter()
         if now - last_report >= progress_every_s:
             stats.seconds = now - start
@@ -326,7 +352,7 @@ def run_selfplay_generation(
             return False
         return written() < target
 
-    pipelined(managers, submit, after_apply)
+    pipelined(managers, submit, after_apply, timings)
     writer.flush()
     stats.seconds = time.perf_counter() - start
     return stats

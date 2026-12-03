@@ -55,5 +55,5 @@ jobs:
       - name: pytest
         # Raise this as each phase is completed (see python/tests/conftest.py).
         env:
-          CHESSZERO_PHASE: "2"
+          CHESSZERO_PHASE: "3"
         run: uv run --no-sync pytest -q

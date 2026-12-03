@@ -254,11 +254,13 @@ generated from seeded random games by `scripts/make_mate_in_1.py`.
 | 3.5 | (Optional) `torch.compile` / CUDA graphs; design B via `OrtBackend` | when the easy wins are gone |
 
 ### Tasks
-- [ ] Benchmark evals/s and games/hour for tiny, small and ResNet at batch sizes 256, 512 and 1024.
-- [ ] Profile and fix the top bottleneck, re-measure, repeat 2–3 times.
-- [ ] Implement `Search::advance` (tree reuse), resign with disabled fraction, and PCR.
-- [ ] Measure storage per game and the real chunk size.
-- [ ] **Update FEASIBILITY.md** "Measured" columns and the time-to-target estimates.
+- [x] Benchmark evals/s and games/hour for tiny, small and ResNet at batch sizes 256, 512 and 1024.
+      (Done for tiny, small and medium with `scripts/bench_selfplay.py`; the ResNet is built in
+      Phase 4 and benchmarked there.)
+- [x] Profile and fix the top bottleneck, re-measure, repeat 2–3 times.
+- [x] Implement `Search::advance` (tree reuse), resign with disabled fraction, and PCR.
+- [x] Measure storage per game and the real chunk size.
+- [x] **Update FEASIBILITY.md** "Measured" columns and the time-to-target estimates.
 
 ### You will learn
 Where the time goes in self-play RL (search vs inference vs glue); batched leaf evaluation and
@@ -272,6 +274,29 @@ reuse) buy training signal per GPU-hour.
 - `small` config: ≥ 1,500 games/hour (about the 50% mark of the estimate). If you are below
   that, revisit the model size before Phase 4.
 - `CHESSZERO_PHASE=3 pytest` passes (add tests for tree reuse and PCR bookkeeping).
+
+**Results (2026-12-04): all met.**
+
+| Criterion | Result |
+|---|---|
+| Benchmark table, ≥ 2 sizes | tiny 160–185k, small 51–54k, medium 26k evals/s (FEASIBILITY §2) |
+| GPU ≥ 80% busy, `small` | **99–100%** by CUDA events (87–93% by nvidia-smi sampling) |
+| `small` ≥ 1,500 games/hour | **~11–17k games/hour** projected (measured evals/s ÷ measured sims/move × 90–130 plies) |
+| `CHESSZERO_PHASE=3 pytest` | passes; Rust `phase3_*` tests cover `Search::advance` and PCR bookkeeping |
+
+The bottleneck chain, one fix at a time (evals/s for `tiny` unless noted):
+
+| Step | Bottleneck found | Fix | Result |
+|---|---|---|---|
+| 1 | GPU idle during Rust work; one CPU core | two pipelined managers; rayon; GIL released | 48k → 78k |
+| 2 | autocast: fp32 LayerNorm, casts, no fused path | bf16 inference copy; compact inputs unpacked on the GPU | → 145k |
+| 3 | LayerNorm 32% of GPU time | compile-friendly encoder block + `torch.compile` | → 181–188k |
+| 4 | gating tail: tiny batches, 85% of each generation | multi-leaf match batching (virtual loss) | gating 800 s → 150 s |
+| 5 | wasted search: subtree thrown away every move | tree reuse | 15–20% fewer evals per game |
+| 6 | (`small`) is anything left besides the network? | CUDA events: pipeline speed = compiled forward speed | nothing left; CUDA graphs tried, rejected |
+
+Also in this phase: resignation's false-positive check now adjusts the threshold
+automatically (ARCHITECTURE §10), and storage is measured at ~2 KB per game (FEASIBILITY §7).
 
 ### Risks
 | Risk | Mitigation |
@@ -426,8 +451,8 @@ weak at very low nodes) · intended use (study, play, research; not for cheating
 
 | When | Decision | Rule |
 |---|---|---|
-| Phase 3 end | Design A → B? | B only if GPU < 70% busy *and* > 15% of time in Python glue |
-| Phase 3 end | Which model size for Phase 4? | `small` if ≥ 1,500 games/h; otherwise `tiny` + ResNet comparison |
+| Phase 3 end | Design A → B? | B only if GPU < 70% busy *and* > 15% of time in Python glue. **Decided: stay with A** (GPU 99–100% busy with `small`) |
+| Phase 3 end | Which model size for Phase 4? | `small` if ≥ 1,500 games/h; otherwise `tiny` + ResNet comparison. **Decided: `small`** (~11–17k games/h) |
 | Phase 4.3 | Transformer vs ResNet | Bake-off rule above |
 | Phase 4 run | Gate vs latest | 3 consecutive rejections not supported by the ladder → latest |
 | Phase 4 run | LR drop | Ladder flat for ~20 generations → LR × 0.3 |

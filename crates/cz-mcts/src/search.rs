@@ -322,12 +322,41 @@ impl<G: Game> Search<G> {
             .find(|&c| self.tree.nodes[c as usize].wins_now)
     }
 
-    /// Tree reuse: make the child reached by `mv` the new root and keep its subtree.
+    /// Tree reuse: play `mv` at the root and make its child the new root, keeping the
+    /// subtree (its visits are search work already paid for).
     ///
-    /// TODO(phase3): copy the subtree into a fresh arena (simplest correct approach) and
-    /// update `root_position`. Until implemented, callers may just build a new `Search`.
+    /// The subtree is copied breadth-first into a fresh arena, which keeps every node's
+    /// children contiguous and drops the rest of the old tree; simpler and safer than
+    /// compacting in place. Statistics keep their perspective: a node's stats belong to
+    /// the player who moved into it, and the new root was entered by the player who
+    /// just played `mv`, exactly as the root convention requires. If `mv` was never
+    /// expanded the new tree is a bare root. Call only with no leaves in flight.
     pub fn advance(&mut self, mv: G::Move) {
-        todo!("phase3: tree reuse")
+        self.root_position.play(mv);
+        let old = std::mem::take(&mut self.tree);
+        let child = old
+            .children(0)
+            .find(|&c| old.nodes[c as usize].mv == Some(mv));
+        let Some(child) = child else {
+            return; // self.tree is already a fresh one-node tree (Default)
+        };
+        let mut root = old.nodes[child as usize].clone();
+        root.mv = None;
+        root.parent = None;
+        root.wins_now = false;
+        debug_assert_eq!(root.in_flight, 0, "advance with leaves in flight");
+        self.tree.nodes[0] = root;
+        let mut queue = std::collections::VecDeque::from([(child, 0 as NodeId)]);
+        while let Some((old_id, new_id)) = queue.pop_front() {
+            let first = self.tree.nodes.len() as NodeId;
+            for (j, old_child) in old.children(old_id).enumerate() {
+                let mut node = old.nodes[old_child as usize].clone();
+                node.parent = Some(new_id);
+                self.tree.nodes.push(node);
+                queue.push_back((old_child, first + j as NodeId));
+            }
+            self.tree.nodes[new_id as usize].first_child = first;
+        }
     }
 }
 
@@ -463,6 +492,72 @@ mod tests {
         search.cancel(&a);
         assert!(search.tree.nodes.iter().all(|n| n.in_flight == 0));
         assert_eq!(search.tree.root().visits, 1, "no visit was added");
+    }
+
+    /// A game whose moves are recorded, so `advance` can be checked against a replay.
+    #[derive(Clone, Debug)]
+    struct Path(Vec<u8>);
+
+    impl Game for Path {
+        type Move = u8;
+        fn legal_moves(&self) -> Vec<u8> {
+            if self.0.len() < 6 {
+                vec![0, 1, 2]
+            } else {
+                vec![]
+            }
+        }
+        fn play(&mut self, mv: u8) {
+            self.0.push(mv);
+        }
+        fn terminal(&self) -> Option<Wdl> {
+            (self.0.len() >= 6).then_some(Wdl::DRAW)
+        }
+    }
+
+    /// Visits of every node reachable from `id`, depth first, children in order.
+    fn shape<G: Game>(s: &Search<G>, id: NodeId, out: &mut Vec<(u32, u16)>) {
+        let n = &s.tree.nodes[id as usize];
+        out.push((n.visits, n.num_children));
+        for c in s.tree.children(id) {
+            shape(s, c, out);
+        }
+    }
+
+    #[test]
+    fn phase3_advance_keeps_exactly_the_chosen_subtree() {
+        let mut search = Search::new(Path(vec![]), SearchConfig::default());
+        search.run(&mut crate::UniformEvaluator, 200);
+        let child = search.tree.children(0).nth(1).unwrap();
+        let mut expected = Vec::new();
+        shape(&search, child, &mut expected);
+        let child_wdl = search.tree.nodes[child as usize].wdl_sum;
+
+        search.advance(1);
+        assert_eq!(search.root_position.0, vec![1]);
+        let mut got = Vec::new();
+        shape(&search, 0, &mut got);
+        assert_eq!(got, expected, "same subtree, same visits");
+        assert_eq!(search.tree.nodes.len(), expected.len(), "nothing else kept");
+        assert_eq!(search.tree.root().wdl_sum, child_wdl);
+        assert!(search.tree.root().parent.is_none() && search.tree.root().mv.is_none());
+        // Parent links are consistent, and the reused tree keeps searching correctly.
+        for id in 1..search.tree.nodes.len() as NodeId {
+            let p = search.tree.nodes[id as usize].parent.unwrap();
+            assert!(search.tree.children(p).any(|c| c == id));
+        }
+        let before = search.tree.root().visits;
+        search.run(&mut crate::UniformEvaluator, 50);
+        assert_eq!(search.tree.root().visits, before + 50);
+    }
+
+    #[test]
+    fn phase3_advance_to_an_unvisited_move_gives_a_fresh_root() {
+        let mut search = Search::new(Path(vec![]), SearchConfig::default());
+        search.advance(2);
+        assert_eq!(search.tree.nodes.len(), 1);
+        assert_eq!(search.tree.root().visits, 0);
+        assert_eq!(search.root_position.0, vec![2]);
     }
 
     #[test]

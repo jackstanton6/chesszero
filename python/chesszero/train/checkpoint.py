@@ -141,6 +141,14 @@ def load_checkpoint(
     return Checkpoint(generation=generation, model=model, meta=meta, train_state=train_state)
 
 
+def load_metas(run_dir: Path) -> dict[int, dict[str, Any]]:
+    """``meta.json`` of every complete checkpoint, by generation."""
+    metas = {}
+    for path in (Path(run_dir) / "checkpoints").glob("gen_*/meta.json"):
+        metas[int(path.parent.name.split("_")[1])] = json.loads(path.read_text(encoding="utf-8"))
+    return metas
+
+
 def latest_generation(run_dir: Path) -> int | None:
     """Highest generation with a complete checkpoint (its ``meta.json`` exists)."""
     gens = [

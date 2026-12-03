@@ -180,6 +180,13 @@ changes.
 of wall time in Python glue after the A upgrades. The app needs `OrtBackend` anyway
 (Phase 5), so B becomes cheap after Phase 5.
 
+**Phase 3 decision: stay with design A.** `scripts/bench_selfplay.py` measures GPU busy time
+with CUDA events around every batch: **99–100% for `small`** and 89% for `tiny`. For `small`
+the whole self-play pipeline (51–54k evals/s) runs at the speed of the compiled network
+alone (51.5k positions/s): Python, Rust and transfers add nothing, so design B could not
+help. CUDA graphs (`torch.compile(mode="reduce-overhead")`) were tried too: +5% for `small`,
+−20% for `tiny`, not worth the complexity.
+
 ## 5. Interfaces between Rust, Python and the app
 
 ### Rust → Python: `chesszero._core` (crates/cz-py, hints in `_core.pyi`)
@@ -198,7 +205,7 @@ of wall time in Python glue after the A upgrades. The app needs `OrtBackend` any
 | `.prepare_batch()` | `-> (ndarray[uint64] (n,12), ndarray[uint8] (n,4))` | compact leaves (one per active game, more with `target_batch`); `n == 0` once a `max_games` manager is done; GIL released, all cores |
 | `.batch_roots()` | `-> list[(game_index, white_to_move)]` | who owns each leaf's search (matches split batches by it) |
 | `.apply_batch(policy_logits, wdl_logits)` | `(n,1858) f32, (n,3) f32` | C-contiguous float32 |
-| `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `moves_san`, `result_str`, `termination`, `resigned`, `resign_disabled`, `would_have_resigned`, `random_opening_plies`, `game_index` |
+| `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `moves_san`, `result_str`, `termination`, `resigned`, `resign_disabled`, `would_have_resigned`, `random_opening_plies`, `game_index`, `fresh_sims`, `searches` |
 | `PositionSearch(fens, sims, **search)` | class | one noise-free search per FEN; `prepare_batch` (compact) / `apply_batch` / `results()` (best move, visits, q) |
 
 Rules: no Python call per node; numpy arrays in and out; panics in Rust surface as Python
@@ -410,8 +417,15 @@ set of independent `Gamma(α, 1)` draws, normalised.
 probability ∝ `n(a)^(1/τ)` (τ = 1). After that, play the most-visited move. Matches and the
 app always use the most-visited move.
 
-**Tree reuse:** after a move, the chosen child's subtree becomes the new root (copied into a
-fresh arena, the simplest correct approach). Root noise is re-applied to the new root.
+**Tree reuse:** after a move, the chosen child's subtree becomes the new root (copied
+breadth-first into a fresh arena, the simplest correct approach; `Search::advance`). Visit
+budgets count the reused visits (Leela's convention), so a fast search following a full one
+often needs few or no new simulations. A **full search always runs at least half its budget
+fresh**, and its root noise is applied to the reused root at once, so the noise still shapes
+a real share of the visits that become the training target. Matches do not reuse trees: the
+subtree after a player's move was built by that player's network, not the opponent's.
+Measured saving (Phase 3): simulations per move fell from 80 to ~68 for `tiny` (200/40) and
+from 160 to ~125–130 for `small` (400/80), i.e. 15–20% fewer network evaluations per game.
 
 **Training target:** the root visit distribution `π(a) = n(a) / Σn` from full searches.
 
@@ -430,7 +444,7 @@ optional experiment.
 | P1 | **Temperature schedule** | Sample moves early (diverse openings), then play the best move (accurate results) | τ = 1 for 30 plies, then 0 |
 | P1 | **Dirichlet root noise** | Makes the search try moves the network dismisses, so it can discover they are good | α = 0.3, ε = 0.25 |
 | P1 | **Max game length** | Stops games that shuffle forever; adjudicated as a draw | 450 plies |
-| P1 | **Resignation + disabled fraction** | End hopeless games early (often 20–40% of plies saved). 10% of games never resign; if those show that resigning would have been wrong in > 5% of cases, the threshold moves towards −1. | enabled from gen 10, threshold Q < −0.9 twice, 10% disabled |
+| P1 | **Resignation + disabled fraction** | End hopeless games early (often 20–40% of plies saved). 10% of games never resign; if those show that resigning would have been wrong in > 5% of cases (at least 20 checks), the threshold moves halfway to −1 (−0.9 → −0.95 → −0.975; never back up). The current threshold lives in `state.json`. | enabled from gen 10, threshold Q < −0.9 twice, 10% disabled |
 | P2 | **Playout cap randomisation** (KataGo) | 25% of moves get a full 400-simulation search (recorded, noisy); 75% get a fast 80-simulation search (not recorded). About 2.5× fewer simulations per game, with the same number of good training targets per unit of compute. | p = 0.25, 400 / 80 |
 | P2 | **Random opening plies** | 0–4 uniformly random moves at game start, for diversity without human books. Counters draw collapse. | 0..=4 |
 | P3 | **Gumbel AlphaZero** | Policy improvement that stays valid at 16–64 simulations (see §9) | off |
@@ -626,8 +640,17 @@ TensorBoard scalars (`runs/<run>/tb`), grouped by prefix:
 | `train/` | loss_policy, loss_value, loss_mlh, lr, grad_norm, policy_entropy, kl(π‖p), value_accuracy | losses fall then flatten; entropy falls slowly, not to ~0 |
 | `selfplay/` | games_per_hour, evals_per_sec, avg_plies, draw_rate, decisive_rate, max_plies_rate, resign_rate, resign_false_positive_rate, white_score | draw rate rises gradually (not to > 90% early); FP rate < 5% |
 | `gating/` | score, elo_diff, promoted | mostly promoted early, fewer later |
-| `ladder/` | elo, ci95 | rising curve, flattening over time |
-| `system/` | gpu_util, gpu_mem, gpu_temp, cpu_util, disk_free_gb | GPU > 80% during self-play |
+| `elo/` | best, candidate: chained gating Elo vs gen 0 (`eval.elo.chained_elo`) | rising; inflated, use for trend only |
+| `time/` | selfplay_seconds, train_seconds, gate_seconds per generation | self-play the largest share |
+| `ladder/` | elo, ci95 *(Phase 4)* | rising curve, flattening over time |
+| `system/` | gpu_util, gpu_mem, gpu_temp, cpu_util, disk_free_gb *(not logged yet; `scripts/bench_selfplay.py` measures them)* | GPU > 80% during self-play |
+
+**Elo table and graph at any time:** `python scripts/elo_progress.py --config configs/small.yaml`
+prints every generation's chained Elo (±2 SE, W-D-L, promoted/rejected) and writes
+`runs/<run>/elo.csv` and `elo.svg`. Chained gating Elo has no real-world scale and is
+inflated: on `tiny-v1` the chain said gen 10 = +1404 while gen 10 vs gen 0 directly measured
++727 (98.5%, near the ceiling of what one match can measure). The ladder and the Stockfish
+anchor (Phase 4) give honest, anchored ratings.
 
 ## 16. Licences
 

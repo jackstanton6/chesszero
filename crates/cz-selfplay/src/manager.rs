@@ -59,6 +59,9 @@ struct GameSlot {
     resign_disabled: bool,
     /// Consecutive own moves with root Q below the resign threshold, per colour.
     low_q_streak: [u8; 2],
+    /// Simulations budgeted afresh (not reused) and searches started, this game.
+    fresh_sims: u64,
+    searches: u32,
     would_have_resigned: Option<char>,
 }
 
@@ -132,20 +135,34 @@ impl GameSlot {
             resign_disabled: rng.random::<f32>() < cfg.resign_disabled_fraction,
             low_q_streak: [0; 2],
             would_have_resigned: None,
+            fresh_sims: 0,
+            searches: 0,
         };
         slot.start_search(cfg);
         slot
     }
 
     /// Toss the playout-cap coin for the move about to be searched.
+    ///
+    /// With tree reuse the root may already carry visits: the budget counts them, so
+    /// only the difference is searched (a fast search after a full one often needs
+    /// none). Full searches always run at least half their budget fresh, so the root
+    /// noise added now still shapes a real share of the visits that become the target.
     fn start_search(&mut self, cfg: &SelfPlayConfig) {
         self.full_search = self.rng.random::<f32>() < cfg.p_full;
+        let reused = self.search.tree.root().visits;
         self.sims_left = if self.full_search {
-            cfg.sims_full
+            cfg.sims_full.saturating_sub(reused).max(cfg.sims_full / 2)
         } else {
-            cfg.sims_fast
+            cfg.sims_fast.saturating_sub(reused)
         };
         self.noise_pending = self.full_search;
+        if self.noise_pending && self.search.tree.root().expanded {
+            self.search.add_root_noise(&mut self.rng);
+            self.noise_pending = false;
+        }
+        self.fresh_sims += u64::from(self.sims_left);
+        self.searches += 1;
     }
 
     /// Run simulations until up to `leaves` of them need the network (stored in
@@ -255,8 +272,11 @@ impl GameSlot {
                 .then_some(Outcome::Draw(DrawReason::MaxPlies))
         });
         if outcome.is_none() {
-            // Phase 3: reuse the chosen subtree (`Search::advance`) instead.
-            self.search = Search::new(next, scfg.clone());
+            if cfg.tree_reuse {
+                self.search.advance(mv);
+            } else {
+                self.search = Search::new(next, scfg.clone());
+            }
             self.start_search(cfg);
         }
         outcome.map(|o| (o, false))
@@ -289,6 +309,8 @@ impl GameSlot {
             resign_disabled: self.resign_disabled,
             would_have_resigned: self.would_have_resigned,
             random_opening_plies: self.random_opening_plies,
+            fresh_sims: self.fresh_sims,
+            searches: self.searches,
             samples,
         }
     }
@@ -675,6 +697,70 @@ mod tests {
             assert!(g.moves_uci.len() > 3, "the game went on");
             assert!(g.would_have_resigned.is_some());
         }
+    }
+
+    fn pcr_config(tree_reuse: bool) -> SelfPlayConfig {
+        SelfPlayConfig {
+            concurrent_games: 8,
+            sims_full: 32,
+            sims_fast: 8,
+            p_full: 0.25,
+            max_plies: 60,
+            tree_reuse,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn phase3_pcr_records_only_full_searches_at_rate_p_full() {
+        // Without reuse every search spends exactly its budget, so the simulation count
+        // pins down how many searches were full: those, and only those, are samples.
+        let mut m = SelfPlayManager::new(pcr_config(false), SearchConfig::default(), 11);
+        let games = play(&mut m, [0.0; 3], 40);
+        let (mut full, mut searches) = (0u64, 0u64);
+        for g in &games {
+            let n_full = g.samples.len() as u64;
+            let n_fast = u64::from(g.searches) - n_full;
+            assert_eq!(
+                g.fresh_sims,
+                n_full * 32 + n_fast * 8,
+                "samples == full searches"
+            );
+            full += n_full;
+            searches += u64::from(g.searches);
+        }
+        let rate = full as f64 / searches as f64;
+        assert!(
+            (rate - 0.25).abs() < 0.04,
+            "full-search rate {rate:.3}, searches {searches}"
+        );
+    }
+
+    #[test]
+    fn phase3_tree_reuse_saves_simulations_but_keeps_full_searches_fresh() {
+        let fresh_per_search = |reuse: bool| {
+            let mut m = SelfPlayManager::new(pcr_config(reuse), SearchConfig::default(), 11);
+            let games = play(&mut m, [0.0; 3], 40);
+            let sims: u64 = games.iter().map(|g| g.fresh_sims).sum();
+            let searches: u64 = games.iter().map(|g| u64::from(g.searches)).sum();
+            for g in &games {
+                // Even with reuse, a full search runs >= half its budget fresh, and the
+                // policy targets (root visits, reused ones included) still sum to 1.
+                assert!(g.fresh_sims >= g.samples.len() as u64 * 16);
+                for s in &g.samples {
+                    let sum: f32 = s.policy.iter().map(|&(_, p)| p).sum();
+                    assert!((sum - 1.0).abs() < 1e-4);
+                }
+            }
+            sims as f64 / searches as f64
+        };
+        let (without, with) = (fresh_per_search(false), fresh_per_search(true));
+        // Expected without reuse: 0.25 * 32 + 0.75 * 8 = 14 simulations per search.
+        assert!((without - 14.0).abs() < 1.5, "{without}");
+        assert!(
+            with < 0.9 * without,
+            "reuse should save >10%: {with} vs {without}"
+        );
     }
 
     fn match_config() -> SelfPlayConfig {

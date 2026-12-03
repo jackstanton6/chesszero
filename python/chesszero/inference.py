@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import time
 import warnings
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
@@ -51,10 +52,24 @@ def _triton_available() -> bool:
 class Pending:
     """Results of one ``submit``; ``wait()`` blocks until the GPU is done with them."""
 
-    def __init__(self, event: torch.cuda.Event | None, policy: np.ndarray, wdl: np.ndarray):
+    def __init__(
+        self,
+        event: torch.cuda.Event | None,
+        policy: np.ndarray,
+        wdl: np.ndarray,
+        start: torch.cuda.Event | None = None,
+    ):
         self._event = event
         self._policy = policy
         self._wdl = wdl
+        self._start = start
+
+    def gpu_seconds(self) -> float:
+        """GPU time of this batch (copies + forward), measured with CUDA events. Call
+        after ``wait``. 0 on CPU."""
+        if self._event is None or self._start is None:
+            return 0.0
+        return self._start.elapsed_time(self._event) / 1000.0
 
     def wait(self) -> tuple[np.ndarray, np.ndarray]:
         """``(policy (n, 1858), wdl (n, 3))`` float32 logits."""
@@ -126,6 +141,8 @@ class InferenceNet:
             return Pending(None, out.policy.float().numpy(), out.wdl.float().numpy())
 
         buf = self._buffers[slot]
+        start = torch.cuda.Event(enable_timing=True)
+        start.record()
         # Pad to the bucket size (zeros decode to an empty board: harmless, discarded).
         padded = -(-n // self.bucket) * self.bucket
         # Stage through pinned memory so the copies are truly asynchronous (a copy from
@@ -139,9 +156,9 @@ class InferenceNet:
         out = self.forward(unpack_planes_torch(x_pieces, x_meta, self.dtype))
         buf["policy"][:n].copy_(out.policy[:n].float(), non_blocking=True)
         buf["wdl"][:n].copy_(out.wdl[:n].float(), non_blocking=True)
-        event = torch.cuda.Event()
+        event = torch.cuda.Event(enable_timing=True)
         event.record()
-        return Pending(event, buf["policy"][:n].numpy(), buf["wdl"][:n].numpy())
+        return Pending(event, buf["policy"][:n].numpy(), buf["wdl"][:n].numpy(), start)
 
     def evaluate(self, pieces: np.ndarray, meta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Synchronous convenience: returns copies, safe to keep."""
@@ -162,6 +179,7 @@ def pipelined(
     managers: Sequence[Manager],
     submit: Submit,
     after_apply: Callable[[Any], bool],
+    timings: dict[str, float] | None = None,
 ) -> None:
     """Drive ``managers`` round-robin so the GPU always has a batch queued.
 
@@ -169,7 +187,16 @@ def pipelined(
     ``after_apply(manager)`` (drain finished games; return False to stop), then prepare
     and submit its next batch. While the CPU does that, the GPU is evaluating the other
     managers' batches. A manager whose ``prepare_batch`` returns no positions is done.
+
+    ``timings``, if given, accumulates wall seconds per phase: ``wait`` (blocked on the
+    GPU), ``apply`` and ``prepare`` (Rust), ``submit`` (staging + kernel launches) and
+    ``glue`` (``after_apply``: draining and writing games), plus ``gpu``: GPU time
+    measured with CUDA events. ``gpu`` / wall clock is how busy the GPU really was.
+    (``wait`` alone understates GPU-boundness: once the GPU queue is full, kernel
+    launches inside ``submit`` block too.)
     """
+    t = timings if timings is not None else {}
+    clock = time.perf_counter
     pending: list[Any] = [None] * len(managers)
     for j, mgr in enumerate(managers):
         pieces, meta = mgr.prepare_batch()
@@ -180,14 +207,31 @@ def pipelined(
             for j, mgr in enumerate(managers):
                 if pending[j] is None:
                     continue
+                t0 = clock()
                 policy, wdl = pending[j].wait()
+                gpu = getattr(pending[j], "gpu_seconds", None)
+                t["gpu"] = t.get("gpu", 0.0) + (gpu() if gpu else 0.0)
                 pending[j] = None
+                t1 = clock()
                 mgr.apply_batch(policy, wdl)
-                if not after_apply(mgr):
+                t2 = clock()
+                keep_going = after_apply(mgr)
+                t3 = clock()
+                if not keep_going:
                     return
                 pieces, meta = mgr.prepare_batch()
+                t4 = clock()
                 if len(pieces):
                     pending[j] = submit(j, mgr, pieces, meta)
+                t5 = clock()
+                for key, dt in (
+                    ("wait", t1 - t0),
+                    ("apply", t2 - t1),
+                    ("glue", t3 - t2),
+                    ("prepare", t4 - t3),
+                    ("submit", t5 - t4),
+                ):
+                    t[key] = t.get(key, 0.0) + dt
     finally:
         if torch.cuda.is_available():
             torch.cuda.synchronize()  # outstanding batches must not outlive their buffers

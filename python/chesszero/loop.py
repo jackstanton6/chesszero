@@ -33,7 +33,7 @@ import torch
 import yaml
 
 from chesszero.config import Config
-from chesszero.eval.elo import elo_diff
+from chesszero.eval.elo import chained_elo, elo_diff
 from chesszero.eval.gating import should_promote
 from chesszero.eval.match import MatchResult, play_match
 from chesszero.metrics import MetricLogger, make_logger
@@ -41,12 +41,30 @@ from chesszero.model import build_model
 from chesszero.selfplay.driver import SelfPlayStats, inference_dtype, run_selfplay_generation
 from chesszero.train.checkpoint import (
     load_checkpoint,
+    load_metas,
     read_state,
     save_checkpoint,
     update_meta,
     write_state,
 )
 from chesszero.train.trainer import train_generation
+
+MIN_RESIGN_CHECKS = 20
+"""Resign-disabled games that would have resigned needed before the threshold moves."""
+
+
+def adjust_resign_threshold(
+    threshold: float, checks: int, false_positives: int, max_rate: float
+) -> float:
+    """Move the resign threshold halfway towards -1 if resigning would have been wrong in
+    more than ``max_rate`` of the checked games (the resign-disabled games in which it
+    would have triggered). Halving the distance (-0.9 -> -0.95 -> -0.975) never reaches
+    -1, which would switch resignation off silently. Never moves the other way: a
+    threshold that is too strict only costs time; one that is too loose corrupts data.
+    """
+    if checks < MIN_RESIGN_CHECKS or false_positives / checks <= max_rate:
+        return threshold
+    return -1.0 + (threshold + 1.0) / 2.0
 
 
 def run_dir_for(cfg: Config) -> Path:
@@ -144,15 +162,38 @@ def run_stage(
 
     if stage == "selfplay":
         model = load_checkpoint(run_dir, best, device=device).model
+        threshold = state.get("resign_threshold", cfg.selfplay.resign.threshold)
         stats = run_selfplay_generation(
             cfg,
             gen,
             model,
             run_dir / "selfplay",
             should_stop=lambda: _pause_requested(run_dir),
+            resign_threshold=threshold,
         )
         if stats.stopped:
             return state, True
+        new_threshold = adjust_resign_threshold(
+            threshold,
+            stats.resign_checks,
+            stats.resign_false_positives,
+            cfg.selfplay.resign.max_false_positive_rate,
+        )
+        if stats.resign_checks:
+            rate = stats.resign_false_positive_rate
+            logger.scalar("selfplay/resign_false_positive_rate", rate, gen)
+            print(
+                f"[gen {gen}] resign check: {stats.resign_false_positives}/"
+                f"{stats.resign_checks} would-be resignations were wrong ({100 * rate:.1f}%)"
+                + (
+                    f"; threshold {threshold:.3f} -> {new_threshold:.3f}"
+                    if new_threshold != threshold
+                    else ""
+                ),
+                flush=True,
+            )
+        logger.scalar("selfplay/resign_threshold", new_threshold, gen)
+        state = {**state, "resign_threshold": new_threshold}
         if stats.games:
             _log_selfplay(logger, stats, gen)
             print(f"[gen {gen}] self-play (net {best}): {stats.summary()} {took()}", flush=True)
@@ -189,7 +230,21 @@ def run_stage(
             )
         logger.scalar("gating/promoted", float(promoted), candidate)
         update_meta(run_dir, candidate, gating=gating)
+        # Running Elo vs gen 0 by chaining gating results (inflated; see chained_elo).
+        ratings = chained_elo(load_metas(run_dir))
+        new_best = candidate if promoted else best
+        if candidate in ratings:
+            logger.scalar("elo/candidate", ratings[candidate][0], candidate)
+        if new_best in ratings:
+            elo, err = ratings[new_best]
+            logger.scalar("elo/best", elo, candidate)
+            print(
+                f"[gen {gen}] best net: gen {new_best}, {elo:+.0f} +/- {2 * err:.0f} Elo "
+                "vs gen 0 (chained gating Elo)",
+                flush=True,
+            )
         state = {
+            **state,
             "generation": candidate,
             "best_generation": candidate if promoted else best,
             "stage": "selfplay",

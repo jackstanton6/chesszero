@@ -87,6 +87,7 @@ class SelfPlayCfg:
     random_opening_plies: int = 4
     max_plies: int = 450
     policy_softmax_temp: float = 1.0
+    tree_reuse: bool = True  # keep the chosen move's subtree (see cz_selfplay config)
     games_per_generation: int = 5000
     # torch.compile the bf16 inference copy (needs Triton; falls back to eager with a
     # warning). ~25% faster self-play and matches with the tiny net.

@@ -6,6 +6,10 @@ measurements.**
 
 > 🔶 **Every number marked *(est.)* is a back-of-envelope estimate.** Phase 3 measures the
 > real values and fills the *Measured* columns. Update this file when you do.
+>
+> ✅ **Phase 3 measurements (2026-12-04, RTX 5070 Ti + Ryzen 9 5900X):** self-play is 2–4×
+> faster than estimated. `small` makes **~11–17k games/hour** (estimate: 3,500), and the GPU
+> is 99–100% busy. Reproduce with `python scripts/bench_selfplay.py`.
 
 ---
 
@@ -49,10 +53,23 @@ inference of small networks reaches perhaps **15–35%** of that. We assume abou
 
 | Model | Params | FLOPs/eval | Theoretical evals/s at 20 TFLOPS | Realistic evals/s *(est.)* | **Measured (Phase 3)** |
 |---|---|---|---|---|---|
-| tiny transformer | 1.0 M | 0.11 G | ~180k | 30–60k (CPU/MCTS-bound) | **181–188k** (bf16, compiled, pipelined; 48k before) |
-| **small transformer** | 5.7 M | 0.71 G | ~28k | **10–25k** | _ |
-| medium transformer | 15 M | 1.9 G | ~10k | 4–9k | _ |
-| ResNet 10×128 | ~6 M | 0.4 G | ~50k | 15–40k | _ |
+| tiny transformer | 1.0 M | 0.11 G | ~180k | 30–60k (CPU/MCTS-bound) | **160–185k** (bf16, compiled, pipelined; 48k before) |
+| **small transformer** | 5.7 M | 0.71 G | ~28k | **10–25k** | **51–54k** (≈ 38 TFLOPS effective) |
+| medium transformer | 15 M | 1.9 G | ~10k | 4–9k | **26k** |
+| ResNet 10×128 | ~6 M | 0.4 G | ~50k | 15–40k | _ (built in Phase 4) |
+
+Measured with `scripts/bench_selfplay.py` (random nets, after warm-up), per-manager batch
+256 / 512 / 1024 (`concurrent_games` = 2 × batch):
+
+| Model | batch 256 | batch 512 | batch 1024 | GPU busy (CUDA events) | sims/move (tree reuse) |
+|---|---|---|---|---|---|
+| tiny | 59k | 101–109k | 162–183k | 81–89% | 68 (of 80) |
+| small | 44k | 52–54k | 51–54k | 99–100% | 123–134 (of 160) |
+| medium | 26k | 26k | 26k | 94–96% (nvidia-smi) | 103–133 (of 160) |
+
+`small` and `medium` saturate the GPU from batch 512 on; `tiny` keeps gaining up to 1024 and is
+then partly limited by the CPU side (Rust ~37% of wall time). The GPU budget assumption below
+(20 TFLOPS effective) was pessimistic: `small` reaches about 38.
 
 ### Games per day
 
@@ -64,18 +81,28 @@ this further and is not counted here.
 | Model | Evals/s (mid) | Games/hour | Games / 24 h of self-play | Samples/game | **Measured games/h** |
 |---|---|---|---|---|---|
 | tiny | 45k | ~10,400 | ~250k | ~32 | **~60k** (early gens: ~80 plies, ~19 samples/game) |
-| **small** | 15k | **~3,500** | **~83k** | ~32 | _ |
-| medium | 6k | ~1,400 | ~33k | ~32 | _ |
+| **small** | 15k | **~3,500** | **~83k** | ~32 | **~11–17k** (projected, see below) |
+| medium | 6k | ~1,400 | ~33k | ~32 | **~5–10k** |
+
+Measured games/hour need a trained net (random nets play odd, long games), so the `small`
+and `medium` figures are projected: measured evals/s ÷ (measured sims/move × game length),
+for 90 plies (what `tiny` gen 10 plays) to 130 plies (the estimate above).
 | ResNet 10×128 | 25k | ~5,800 | ~140k | ~32 | _ |
 
 **Hobby reality factor:** the GPU is also your daily machine. Plan for about **50% effective
 availability** (overnight, workdays while you're out), so `small` gives **~40k games/day**
 *(est.)*.
 
-Training is cheap in comparison: `small` trains at roughly 10–15k samples/s *(est.)*. A day of
+Training is cheap in comparison: `small` trains at roughly 10–15k samples/s *(est.)*; measured
+**10.6k samples/s** (96 ms per 1024-sample step, of which 6 ms is sampling on the CPU). A day of
 self-play (~1.3M samples) × reuse 4 takes about 7 minutes of training. Gating (400 games at 400
-sims) costs about 20 min per generation, and the ladder about 15 min per 5 generations.
-Self-play stays at ≥ 80% of GPU time.
+sims) costs about 20 min per generation *(est.)*; with multi-leaf match batching it is about
+14M evaluations, **~5 min** at the measured rate. The ladder adds about 15 min per 5
+generations. Self-play stays at ≥ 70% of GPU time.
+
+**Measured per generation, `small` (5,000 games):** self-play ~18–26 min, training ~1 min,
+gating ~5 min: **~25–32 minutes**, so about **9,000–12,000 games per GPU-hour** including all
+overheads, or **~110–145k games per day** at 50% availability (estimate: 40k).
 
 **Measured (Phase 2, `tiny`, 2000 games/generation):** self-play ~2 min, training ~10 s,
 gating (200 games at 200 sims) ~2.5 min, so roughly **5 minutes per generation**. Gating is
@@ -88,17 +115,18 @@ now about half of each generation; at Phase 4 scale, `gating.games` / `gating.si
 > results are sparse, and results vary with settings. Treat the ranges as order-of-magnitude
 > guides and replace them with your own ladder data.
 
-| Band (anchored, see ARCHITECTURE §12) | Typical behaviour | Games, `small` net *(est.)* | Days at ~40k games/day *(est.)* |
-|---|---|---|---|
-| beats random 100% | captures free pieces, finds mate-in-1 sometimes | 10k–50k | < 1–2 |
-| ~1000 | stops hanging pieces | 50k–200k | 2–5 |
-| ~1400 | basic tactics, sensible development | 200k–600k | 5–15 |
-| **~1800** | solid club tactics, simple endgames | **0.6M–2M** | **15–50** |
-| **~2200** | strong club; may need `medium` | **2M–6M** | **50–150** |
+| Band (anchored, see ARCHITECTURE §12) | Typical behaviour | Games, `small` net *(est.)* | Days at ~40k games/day *(est.)* | **Days at ~125k/day (Phase 3 measured rate)** |
+|---|---|---|---|---|
+| beats random 100% | captures free pieces, finds mate-in-1 sometimes | 10k–50k | < 1–2 | < 1 (seen: `tiny` gen 1, 2,000 games) |
+| ~1000 | stops hanging pieces | 50k–200k | 2–5 | 0.5–2 |
+| ~1400 | basic tactics, sensible development | 200k–600k | 5–15 | 2–5 |
+| **~1800** | solid club tactics, simple endgames | **0.6M–2M** | **15–50** | **5–16** |
+| **~2200** | strong club; may need `medium` | **2M–6M** | **50–150** | **16–48** |
 
-So the v1 goal (1800) is about **2–7 weeks of GPU time**, and the stretch goal (2200) is
-about **2–5 months** *(est.)*. That matches a "several months, hobby pace" plan, and leaves
-time for one restart.
+So the v1 goal (1800) was estimated at **2–7 weeks of GPU time**; at the measured throughput
+it is **about 1–2.5 weeks**, and the stretch goal (2200) about **2–7 weeks** instead of 2–5
+months. The games-per-band column is still an estimate (only Phase 4's ladder can replace
+it), so treat the new days as "3× faster than planned", not as a promise.
 
 ## 4. Pure zero at small scale: problems and mitigations
 
@@ -143,12 +171,13 @@ time for one restart.
 
 | Item | Size *(est.)* | Per | Notes |
 |---|---|---|---|
-| Training sample (raw) | ~250 B | sample | 99 B position + ~35 legal moves × 4 B + targets |
-| Training sample (`.npz` compressed) | ~120 B | sample | bitboards compress well |
-| Per game (~32 samples) + PGN | ~5 KB | game | |
-| Per generation (5,000 games) | ~25 MB | generation | |
-| **1M games** | **~5 GB** | | |
-| 5M games | ~25 GB | | |
+| Training sample (raw) | ~250 B (**measured ~210 B**) | sample | 99 B position + ~35 legal moves × 4 B + targets (measured: 24 legal moves/sample) |
+| Training sample (`.npz` compressed) | ~120 B (**measured 56 B**) | sample | bitboards compress well (3.8×) |
+| Per game (~32 samples) + PGN | ~5 KB (**measured 2.0 KB**: 1.2 KB `.npz` + 0.8 KB PGN) | game | `tiny`, ~21 samples/game |
+| Chunk (64 games) | **measured 72 KiB** | chunk | |
+| Per generation (5,000 games) | ~25 MB (**~10 MB**) | generation | |
+| **1M games** | **~5 GB (~2 GB measured rate)** | | |
+| 5M games | ~25 GB (~10 GB) | | |
 | Checkpoint, `small`, weights only (fp32) | ~23 MB | generation | keep all: 300 gens ≈ 7 GB |
 | `train_state.pt` (AdamW moments) | ~70 MB | | keep newest 3 |
 | ONNX export | ~23 MB (fp32), ~12 MB (fp16) | selected gens | |

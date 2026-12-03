@@ -50,3 +50,20 @@ def test_window_grows_and_is_clamped() -> None:
 
 def test_steps_for_generation() -> None:
     assert steps_for_generation(160_000, 1024, 4.0) == 625
+
+
+def test_chained_elo_follows_gating_opponents() -> None:
+    from chesszero.eval.elo import chained_elo
+
+    metas = {
+        0: {},
+        1: {"gating": {"opponent": 0, "w": 75, "d": 0, "l": 25, "promoted": True}},
+        2: {"gating": {"opponent": 1, "w": 50, "d": 0, "l": 50, "promoted": False}},
+        3: {"gating": {"opponent": 1, "w": 75, "d": 0, "l": 25, "promoted": True}},
+    }
+    r = chained_elo(metas)
+    assert r[0] == (0.0, 0.0)
+    assert r[1][0] == pytest.approx(190.8, abs=0.1)  # 75% -> +190.8
+    assert r[2][0] == pytest.approx(r[1][0])  # 50% vs gen 1 -> same as gen 1
+    assert r[3][0] == pytest.approx(2 * 190.8, abs=0.2)  # chained via gen 1
+    assert r[3][1] > r[1][1] > 0  # errors grow along the chain

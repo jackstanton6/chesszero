@@ -40,6 +40,11 @@ pub struct SelfPlayConfig {
     pub resign_threshold: f32,
     /// Fraction of games in which resignation is disabled, to measure false positives.
     pub resign_disabled_fraction: f32,
+    /// Reuse the chosen move's subtree for the next search (`Search::advance`). Visit
+    /// budgets then count reused visits too; full searches still run at least half
+    /// their budget fresh, so root noise shapes a real share of the training target.
+    /// Matches turn it off: the subtree after a move was built by the *other* network.
+    pub tree_reuse: bool,
     /// Policy softmax temperature applied to network logits before search.
     pub policy_softmax_temp: f32,
 }
@@ -62,6 +67,7 @@ impl Default for SelfPlayConfig {
             resign_enabled: false,
             resign_threshold: -0.9,
             resign_disabled_fraction: 0.1,
+            tree_reuse: true,
             policy_softmax_temp: 1.0,
         }
     }
