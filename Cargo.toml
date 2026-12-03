@@ -1,0 +1,52 @@
+# ChessZero Cargo workspace.
+#
+# Every Rust crate lives in crates/. The Tauri desktop app (app/src-tauri) is
+# deliberately NOT a workspace member: it needs system WebView libraries and a
+# built frontend, which would make `cargo test --workspace` heavy for CI.
+# It joins in Phase 5 as its own workspace that depends on these crates by path.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/cz-chess",
+    "crates/cz-mcts",
+    "crates/cz-selfplay",
+    "crates/cz-infer",
+    "crates/cz-engine",
+    "crates/cz-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/YOUR-GITHUB-USER/chesszero"
+
+[workspace.dependencies]
+# Internal crates
+cz-chess = { path = "crates/cz-chess" }
+cz-mcts = { path = "crates/cz-mcts" }
+cz-selfplay = { path = "crates/cz-selfplay" }
+cz-infer = { path = "crates/cz-infer" }
+cz-engine = { path = "crates/cz-engine" }
+
+# External crates (all MIT and/or Apache-2.0; see docs/ARCHITECTURE.md#licences)
+cozy-chess = "0.3.4"
+rand = "0.9"
+rand_distr = "0.5"
+thiserror = "2"
+pyo3 = "0.30"
+numpy = "0.30"
+# Phase 3+/5: ONNX Runtime bindings. Only compiled with the `ort` feature of cz-infer.
+ort = "=2.0.0-rc.15"
+
+[profile.release]
+# Self-play speed matters; keep line tables so profilers can show function names.
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+# Optimise dependencies even in debug builds so perft tests run in seconds.
+opt-level = 3

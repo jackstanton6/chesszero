@@ -1,0 +1,11 @@
+[package]
+name = "cz-mcts"
+description = "ChessZero Monte Carlo Tree Search with PUCT, generic over any two-player game."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rand.workspace = true
+rand_distr.workspace = true

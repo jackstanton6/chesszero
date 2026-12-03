@@ -1,0 +1,594 @@
+# ChessZero architecture
+
+This document is the **specification**: the code in `crates/` and `python/` must match it.
+When you change a format or an interface, change this file in the same commit.
+
+Terms in **bold** are defined in [GLOSSARY.md](GLOSSARY.md).
+
+- [1. The big picture](#1-the-big-picture)
+- [2. Decision record](#2-decision-record)
+- [3. Components](#3-components)
+- [4. Self-play data flow (design A vs B)](#4-self-play-data-flow-design-a-vs-b)
+- [5. Interfaces between Rust, Python and the app](#5-interfaces-between-rust-python-and-the-app)
+- [6. Board encoding](#6-board-encoding)
+- [7. Move encoding](#7-move-encoding)
+- [8. Network](#8-network)
+- [9. MCTS](#9-mcts)
+- [10. Self-play settings and efficiency techniques](#10-self-play-settings-and-efficiency-techniques)
+- [11. Training](#11-training)
+- [12. Evaluation: gating, ladder, anchor](#12-evaluation-gating-ladder-anchor)
+- [13. File formats](#13-file-formats)
+- [14. Desktop app](#14-desktop-app)
+- [15. Monitoring](#15-monitoring)
+- [16. Licences](#16-licences)
+
+---
+
+## 1. The big picture
+
+```mermaid
+flowchart TB
+    subgraph Rust["Rust (crates/)"]
+        chess["cz-chess<br/>rules · encoding · move index · perft"]
+        mcts["cz-mcts<br/>PUCT search, batching API"]
+        sp["cz-selfplay<br/>N concurrent games"]
+        infer["cz-infer<br/>ONNX Runtime (feature)"]
+        engine["cz-engine<br/>analysis API for the app"]
+        py["cz-py<br/>PyO3 → chesszero._core"]
+        chess --> mcts
+        chess --> sp
+        mcts --> sp
+        chess --> infer
+        mcts --> infer
+        infer --> engine
+        sp --> py
+        engine --> py
+    end
+    subgraph Python["Python (python/chesszero)"]
+        driver["selfplay.driver<br/>batches → PyTorch → back"]
+        model["model<br/>transformer / ResNet"]
+        train["train<br/>buffer · loss · trainer · checkpoints"]
+        evals["eval<br/>gating · ladder (Ordo) · anchor (UCI)"]
+        export["export<br/>safetensors · ONNX · model card"]
+    end
+    subgraph Disk["runs/&lt;name&gt;/"]
+        data[("selfplay/gen_*/chunk_*.npz<br/>+ games.pgn")]
+        ckpt[("checkpoints/gen_*/<br/>model.safetensors · config.json · meta.json")]
+        ladder[("ladder/progress.json")]
+    end
+    subgraph App["Desktop app (Tauri)"]
+        ui["Svelte UI<br/>board · eval bar/graph · thinking panel · progress"]
+        backend["src-tauri (thin)<br/>commands & events"]
+    end
+    py <--> driver
+    model --> driver
+    driver --> data
+    data --> train
+    train --> ckpt
+    ckpt --> evals
+    evals --> ladder
+    ckpt --> export
+    export -->|model.onnx| backend
+    ladder --> backend
+    backend --> engine
+    ui <--> backend
+```
+
+**The rule of thumb:** Rust does everything that runs per *position* (millions of times per
+second). Python does everything that runs per *batch* or per *generation*. The app never
+imports Python: it runs exported ONNX models natively.
+
+## 2. Decision record
+
+| # | Decision | Choice | Why | Revisit if |
+|---|---|---|---|---|
+| D1 | Move generation | **cozy-chess (MIT)** behind our `Position` wrapper; hand-written bitboards optional | Fast, correct, permissive licence. `shakmaty` is GPL-3.0. Writing a movegen teaches bitboards but doesn't make the AI stronger. | — |
+| D2 | Policy encoding | **1858-move flat index** (Leela-style, our own generator) | Compact, every entry is a possible move, maps naturally onto an attention policy head (from-square × to-square). See §7. | — |
+| D3 | Rust inference | **ort** (ONNX Runtime) | One model format; CUDA/TensorRT/DirectML/CPU providers; small enough to ship. `tch-rs` needs about 2 GB of libtorch tied to one version; `candle` needs nvcc builds for sm_120 and is less tuned. | ORT lacks sm_120 support at Phase 5 (then: CPU first, or candle) |
+| D4 | Self-play design | **A first** (Rust games, PyTorch batches), B optional | One copy of the model, easy debugging; batching keeps Python overhead small. | Phase 3 profiling shows > 15% time in Python glue |
+| D5 | Input history | **Current position only** (22 planes) | Simpler; FEN-started games need no fake history; repetitions and en passant are explicit planes. | A Phase 4 experiment shows history gives > 30 Elo |
+| D6 | Network | **Small transformer**, ResNet fallback | Leela's experience: attention beats convolution per parameter in chess. Fallback reduces the risk of data hunger. | Decision point in PLAN Phase 4 |
+| D7 | Value head | **WDL** (3-way softmax) | Separates "drawish" from "unclear", which gives better draw handling and the W/D/L display. | — |
+| D8 | Frontend | **Svelte 5 + TypeScript**, cm-chessboard (MIT), chess.js (BSD-2) | Least boilerplate. `chessground` is GPL-3.0. | — |
+| D9 | Logging | **TensorBoard** behind `MetricLogger` | Offline, no account, robust for runs lasting weeks. | You want hosted dashboards (Trackio/W&B adapter) |
+| D10 | Licence | **MIT** | Your choice; compatible with all dependencies. | — |
+| D11 | Strength measurement | Gating + **Ordo** ladder, optional Stockfish anchor | As decided. Ordo and Stockfish run as external programs, which raises no licence issue. | — |
+| D12 | Data format | `.npz` chunks, compact bitboards, sparse policy | numpy-native, compressed, atomic; Rust can write it later with `ndarray-npy`. | Loading becomes a bottleneck (then: memory-mapped `.npy`) |
+
+## 3. Components
+
+| Component | Lives in | Responsibility | Phase |
+|---|---|---|---|
+| `cz-chess` | `crates/cz-chess` | `Position` (FEN, legal moves, play, repetitions, outcome, UCI), `EncodedPosition` (22 planes), 1858 policy map, perft | 1 |
+| `cz-mcts` | `crates/cz-mcts` | `Game` trait, arena `Tree`, `Search` (select/apply split for batching), noise, temperature, tree reuse, `Evaluator` trait, uniform + rollout evaluators | 1–3 |
+| `cz-selfplay` | `crates/cz-selfplay` | `SelfPlayManager`: N games in lock-step, PCR, resign, random openings, `GameRecord`s | 2–3 |
+| `cz-infer` | `crates/cz-infer` | `NetBackend` trait, `DummyBackend`, `OrtBackend` (feature `ort`), `NetEvaluator` adapter | 3/5 |
+| `cz-engine` | `crates/cz-engine` | App-facing API: `Engine::analyse` (multi-PV, info stream), checkpoint discovery, WDL→cp | 5 |
+| `cz-py` | `crates/cz-py` | PyO3 module `chesszero._core` | 1–2 |
+| `chesszero.model` | python | `ChessNet` interface, `ChessTransformer`, `ChessResNet`, `build_model` | 2, 4 |
+| `chesszero.selfplay` | python | Design-A driver: batches ⇄ PyTorch, writes chunks | 2 |
+| `chesszero.train` | python | `ReplayBuffer` (KataGo window), loss, trainer, checkpoints | 2 |
+| `chesszero.eval` | python | matches, gating, Ordo ladder, UCI client, Elo maths, WDL→cp | 2, 4 |
+| `chesszero.export` | python | safetensors + config.json, ONNX, HF model card | 5–6 |
+| `app/` | Tauri | UI + thin Rust backend over `cz-engine` | 5 |
+
+## 4. Self-play data flow (design A vs B)
+
+### Design A (build this first)
+
+```mermaid
+sequenceDiagram
+    participant Py as Python driver
+    participant Rs as Rust SelfPlayManager (256–512 games)
+    participant GPU as PyTorch model (GPU)
+    participant Disk as runs/…/selfplay/gen_G/
+    loop until games_per_generation reached
+        Py->>Rs: prepare_batch()
+        Note over Rs: for each game: if move budget spent → pick move,<br/>record sample, maybe end game; then PUCT-select one leaf,<br/>encode it (22×8×8)
+        Rs-->>Py: planes (n, 22, 8, 8) float32
+        Py->>GPU: model(planes) under bf16 autocast
+        GPU-->>Py: policy (n, 1858), wdl (n, 3)
+        Py->>Rs: apply_batch(policy, wdl)
+        Note over Rs: softmax over legal moves → priors;<br/>expand leaf; back up WDL to root
+        Py->>Rs: drain_finished()
+        Rs-->>Py: finished GameRecords (numpy arrays)
+        Py->>Disk: write chunk_*.npz + games.pgn (atomic)
+    end
+```
+
+**Why batching across games works:** with 512 games and one leaf per game, every batch has
+up to 512 positions and no two leaves share a tree. Virtual loss is not even needed for
+self-play. That makes this the simplest design that keeps a GPU busy.
+
+**Overhead budget:** one Python→Rust call per batch, not per node. At around 30 batches/s
+the glue costs a few milliseconds per batch (estimate; measured in Phase 3).
+
+**Phase 3 upgrades (in order of expected value):** (1) two managers that alternate so the
+CPU prepares batch *k+1* while the GPU runs batch *k*; (2) a fixed batch size (pad the last
+batch) for CUDA graphs / `torch.compile`; (3) pinned host memory and `non_blocking` copies;
+(4) release the GIL during Rust work.
+
+### Design B (optional, Phase 3+)
+
+Rust runs the whole loop itself through `cz-infer::OrtBackend`, and Python only trains.
+The `SelfPlayManager` is identical; only the thing between `prepare_batch` and `apply_batch`
+changes.
+
+| | A: Python drives | B: Rust drives |
+|---|---|---|
+| Model copies | one (PyTorch) | PyTorch for training + ONNX for self-play |
+| Per generation | nothing extra | export ONNX, verify, reload |
+| Debugging | everything inspectable in Python | needs Rust-side logging |
+| Speed ceiling | Python glue + PyTorch eager | ORT/TensorRT kernels, no GIL |
+| Learner load | lower | higher (ORT, threading) |
+
+**Switch to B only if** the Phase 3 benchmark shows the GPU under 70% busy *and* more than 15%
+of wall time in Python glue after the A upgrades. The app needs `OrtBackend` anyway
+(Phase 5), so B becomes cheap after Phase 5.
+
+## 5. Interfaces between Rust, Python and the app
+
+### Rust → Python: `chesszero._core` (crates/cz-py, hints in `_core.pyi`)
+
+| Name | Signature | Notes |
+|---|---|---|
+| `NUM_PLANES`, `POLICY_SIZE`, `ENCODING_VERSION`, `POLICY_MAP_VERSION`, `__version__` | constants | tested against `chesszero.constants` |
+| `legal_moves(fen)` | `-> list[str]` | standard UCI (`e1g1`, `e7e8q`) |
+| `perft(fen, depth)` | `-> int` | |
+| `q_to_centipawns(q)` | `-> int` | same formula as the app |
+| `SelfPlayManager(seed, concurrent_games, sims_full, sims_fast, p_full, max_plies)` | class | Phase 2: accepts the full config as a dict |
+| `.prepare_batch()` | `-> ndarray[float32] (n,22,8,8)` | |
+| `.apply_batch(policy_logits, wdl_logits)` | `(n,1858) f32, (n,3) f32` | C-contiguous float32 |
+| `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `outcome`, `resigned`, `resign_disabled`, `would_have_resigned` |
+
+Rules: no Python call per node; numpy arrays in and out; panics in Rust surface as Python
+exceptions (PyO3 converts them), so a `todo!()` fails loudly instead of corrupting data.
+
+### Python → app: files
+
+The app never talks to Python. It reads:
+- `models/gen_XXXXX/model.onnx` + `config.json` + `meta.json` (produced by `chesszero export`)
+- `models/progress.json` (produced by `chesszero ladder`)
+
+### App frontend ⇄ Tauri backend (Phase 5)
+
+Commands (`invoke`) and events (`listen`). Payloads are JSON (serde).
+
+| Command | Arguments | Returns |
+|---|---|---|
+| `list_checkpoints` | — | `CheckpointInfo[]` (generation, arch, elo?) |
+| `load_engine` | `slot: "a" \| "b"`, `generation`, `device: "auto" \| "gpu" \| "cpu"` | `{ device_used }` |
+| `start_analysis` | `slot`, `fen`, `moves[]`, `limit {nodes \| time_ms \| infinite}`, `multipv` | — (emits events) |
+| `stop_analysis` | `slot` | final `AnalysisInfo` |
+| `engine_move` | `slot`, `fen`, `moves[]`, `limit` | `{ uci, info: AnalysisInfo }` |
+| `raw_policy` | `slot`, `fen`, `moves[]` | `[uci, prob][]` |
+| `start_match` | `white_gen`, `black_gen`, `limit`, `games` | — (emits events) |
+| `stop_match` | — | — |
+| `get_progress` | — | contents of `progress.json` |
+
+| Event | Payload |
+|---|---|
+| `analysis-info` | `{ slot, info: AnalysisInfo }`, at most 5 per second |
+| `match-move` | `{ game, ply, uci, info: AnalysisInfo }` |
+| `match-end` | `{ game, result, pgn }` |
+
+`AnalysisInfo` = `{ lines: [{ moves[], visits, wdl_white[3], cp_white }], nodes, nodes_per_sec, depth, seldepth, raw_policy: [uci, prob][] }`
+(Rust type: `cz_engine::AnalysisInfo`).
+
+## 6. Board encoding
+
+The network input is **22 planes of 8×8** (`ENCODING_VERSION = 1`), always from the
+**side-to-move's point of view**. When Black is to move, the board is mirrored vertically
+(`square ^ 56`: a1↔a8). The network therefore only ever learns to play "upwards", which
+halves what it must learn. We mirror instead of rotating because castling is not
+left-right symmetric.
+
+| Plane | Content | Values |
+|---|---|---|
+| 0–5 | our P, N, B, R, Q, K | 1 where the piece is |
+| 6–11 | their P, N, B, R, Q, K | 1 where the piece is |
+| 12 | current position occurred before (≥ 1 time) | all 0 / all 1 |
+| 13 | current position occurred ≥ 2 times before | all 0 / all 1 |
+| 14, 15 | we can castle king-side / queen-side | all 0 / all 1 |
+| 16, 17 | they can castle king-side / queen-side | all 0 / all 1 |
+| 18 | en-passant target square | one-hot |
+| 19 | rule-50 halfmove clock / 100 | constant in [0, 1+] |
+| 20 | side to move is Black | all 0 / all 1 |
+| 21 | ones | all 1 (lets convolutions detect the board edge) |
+
+Square numbering: a1 = 0, b1 = 1, …, h8 = 63. Tensor layout: `planes[c, rank, file]`
+where `square = rank * 8 + file`.
+
+**Compact form** (`EncodedPosition`, what training data stores): 12 × `u64` bitboards for
+planes 0–11, plus `flags: u8` (bits: us-OO, us-OOO, them-OO, them-OOO, black-to-move, rep≥1,
+rep≥2), `ep_square: u8` (255 = none) and `rule50: u8`. That is 99 bytes. Planes 12–21 are
+reconstructed from these.
+
+**Why no move history (D5)?** AlphaZero fed the last 8 positions (119 planes). History
+mostly tells the network about repetitions and en passant, which we encode explicitly.
+Without history, a position set up from a FEN (in the app) looks exactly like one reached in
+play, and training samples are about 8× smaller. History can be added later as an experiment
+(`ENCODING_VERSION = 2`).
+
+## 7. Move encoding
+
+The policy head outputs **1858 logits** (`POLICY_MAP_VERSION = 1`). Moves are expressed in
+the same mirrored side-to-move frame as the input:
+
+| Range | Moves | Count |
+|---|---|---|
+| from→to pairs | every (from, to) reachable by a queen move (1456) or a knight move (336) on an empty board | 1792 |
+| under-promotions | each rank-7 → rank-8 pawn move (8 straight + 14 diagonal) × {N, B, R} | 66 |
+| | **total** | **1858** |
+
+- A queen promotion uses the plain from→to entry (`e7e8` = `e7e8q`).
+- Castling is encoded as the king's two-square move (`e1g1`), not cozy-chess's internal
+  king-takes-rook form.
+- Order: for `from` in 0..64, queen-direction moves (N, NE, E, SE, S, SW, W, NW; distance
+  1..7) then knight moves (fixed order), then the 66 under-promotions. The order is frozen by
+  tests; changing it means bumping `POLICY_MAP_VERSION`.
+- The table is **generated by our own code**. We do not copy Leela's GPL table, and our
+  ordering differs, so Leela weights are not compatible (by design).
+
+**Trade-off vs AlphaZero's 8×8×73 = 4672 layout:** AlphaZero's layout ("from-square ×
+move-type") fits a convolutional policy head, but about 60% of its entries can never be
+legal (moves off the board). The 1858 list has no impossible entries and maps directly onto
+an attention policy (from-token × to-token). The ResNet fallback uses a fully connected
+layer to 1858, so both architectures share one output format, one data format and one
+search.
+
+**Illegal moves:** the search only reads logits of legal moves (softmax over legal moves);
+training masks illegal moves to −∞.
+
+## 8. Network
+
+### Interface (all architectures)
+
+| | Name | Shape | dtype |
+|---|---|---|---|
+| input | `planes` | (B, 22, 8, 8) | float32 (bf16 inside autocast) |
+| output | `policy` | (B, 1858) | logits |
+| output | `wdl` | (B, 3) | logits (win, draw, loss), side-to-move view |
+| output (optional) | `moves_left` | (B,) | predicted plies to game end |
+
+### Transformer (default)
+
+```
+planes (B,22,8,8) → tokens (B,64,22) → Linear(22,d) + pos-emb(64,d)
+→ L × [ LN → MHSA(h heads) → +res → LN → FFN(d→f→d, GELU) → +res ] → LN
+→ policy head:  Q = W_q·x, K = W_k·x  →  logits[from,to] = Q_from·K_to/√d_k   (B,64,64)
+                 gather 1792 from→to entries; under-promo: Linear on rank-7 tokens → 66
+→ value head:   Linear(d,32) per token → flatten 2048 → Linear(2048,128) → ReLU → Linear(128,3)
+→ moves-left:   same shape as value head, 1 output (optional)
+```
+
+| Size | d | layers | heads | FFN | Params (≈) | FLOPs/position (≈) |
+|---|---|---|---|---|---|---|
+| tiny | 128 | 6 | 4 | 256 | 1.1 M | 0.11 GFLOP |
+| **small (v1 default)** | 256 | 10 | 8 | 512 | 5.7 M | 0.71 GFLOP |
+| medium | 384 | 12 | 12 | 768 | 15 M | 1.9 GFLOP |
+
+(Parameter counts: 4d² attention + 2·d·f FFN per layer, plus heads. FLOPs = 2 × trunk
+weights × 64 tokens + attention. These are estimates; `model.num_parameters()` is the truth.)
+
+Optional improvements, only after the baseline works: Leela's *smolgen* (dynamic,
+position-dependent attention bias), relative position encodings, Mish activation.
+
+### ResNet fallback (10 × 128)
+
+Input conv 3×3 → 10 residual blocks (two 3×3 convs + BatchNorm, optional squeeze-excitation)
+→ policy head (1×1 conv → 32 ch → Linear 2048→1858) → value head (1×1 conv → 32 →
+Linear 2048→128→3). Trunk ≈ 3 M params, about 0.4 GFLOP per position.
+
+### Precision and compilation
+
+- **bf16 autocast** for training and inference. Blackwell has native bf16, which has the same
+  range as fp32, so no `GradScaler` is needed. Keep the loss and softmax in fp32 (autocast
+  does this).
+- **`torch.compile`** is optional. Measure it in Phase 3 and enable it only if it is ≥ 15%
+  faster. On Windows it needs Triton (`triton-windows`). If it fails, skip it rather than
+  spending a weekend on it.
+- Inference batch sizes: pad to a fixed size (e.g. 512) so compiled graphs and CUDA graphs
+  can be reused.
+
+## 9. MCTS
+
+One tree per game, stored as an arena (`Vec<Node>`, children contiguous, `u32` indices).
+
+**Perspective convention:** each node's statistics are from the point of view of the player
+who *made the move into it*. A parent can therefore pick the child with the highest Q
+directly. During backup, W and L swap at every level.
+
+**Selection (PUCT, AlphaZero):**
+
+```
+score(a) = Q(a) + c(N) · P(a) · √N / (1 + n(a))
+c(N)     = ln((1 + N + c_base) / c_base) + c_init        c_base = 19652, c_init = 1.25
+Q(a)     = (W − L) / n(a) over the child's backed-up WDL  ∈ [−1, 1]
+unvisited child: Q = Q(parent) − fpu_reduction (0.3)      "first-play urgency"
+```
+
+**Expansion and backup:** the leaf's position is encoded; the network's logits over legal
+moves are softmaxed (optionally with a policy temperature) into priors `P`; one child is
+created per legal move; the WDL value is added to every node on the path, flipped at each
+level. Terminal positions (mate, stalemate, draw rules) are scored exactly without a
+network call.
+
+**Virtual loss:** when several leaves from *the same tree* are in flight (the app's
+single-game analysis), each selected node temporarily counts as `virtual_loss` extra lost
+visits, so the next selection explores elsewhere. Self-play uses one leaf per tree and
+does not need it.
+
+**Root noise (self-play, full searches only):** `P'(a) = (1 − ε) P(a) + ε η_a`,
+`η ~ Dirichlet(α)`, α = 0.3, ε = 0.25 (AlphaZero's chess values). A Dirichlet sample is a
+set of independent `Gamma(α, 1)` draws, normalised.
+
+**Move choice:** for the first `temperature_plies` (30) plies, sample a move with
+probability ∝ `n(a)^(1/τ)` (τ = 1). After that, play the most-visited move. Matches and the
+app always use the most-visited move.
+
+**Tree reuse:** after a move, the chosen child's subtree becomes the new root (copied into a
+fresh arena, the simplest correct approach). Root noise is re-applied to the new root.
+
+**Training target:** the root visit distribution `π(a) = n(a) / Σn` from full searches.
+
+**Optional, Phase 4b (Gumbel AlphaZero):** at very low simulation counts (16–64), replace
+root PUCT and noise with Gumbel-top-k sampling plus sequential halving, and train on
+`softmax(logits + σ(completed Q))`. This guarantees policy improvement even when not all
+moves are visited. Try it only if you want to cut `sims_full` well below 200.
+
+## 10. Self-play settings and efficiency techniques
+
+Ordered by priority. P1 is required for a sane run, P2 for an efficient one, and P3 is an
+optional experiment.
+
+| Pri | Technique | What it does | Default |
+|---|---|---|---|
+| P1 | **Temperature schedule** | Sample moves early (diverse openings), then play the best move (accurate results) | τ = 1 for 30 plies, then 0 |
+| P1 | **Dirichlet root noise** | Makes the search try moves the network dismisses, so it can discover they are good | α = 0.3, ε = 0.25 |
+| P1 | **Max game length** | Stops games that shuffle forever; adjudicated as a draw | 450 plies |
+| P1 | **Resignation + disabled fraction** | End hopeless games early (often 20–40% of plies saved). 10% of games never resign; if those show that resigning would have been wrong in > 5% of cases, the threshold moves towards −1. | enabled from gen 10, threshold Q < −0.9 twice, 10% disabled |
+| P2 | **Playout cap randomisation** (KataGo) | 25% of moves get a full 400-simulation search (recorded, noisy); 75% get a fast 80-simulation search (not recorded). About 2.5× fewer simulations per game, with the same number of good training targets per unit of compute. | p = 0.25, 400 / 80 |
+| P2 | **Random opening plies** | 0–4 uniformly random moves at game start, for diversity without human books. Counters draw collapse. | 0..=4 |
+| P3 | **Gumbel AlphaZero** | Policy improvement that stays valid at 16–64 simulations (see §9) | off |
+| P3 | **Moves-left head** | Predicts game length. In won positions, prefer shorter wins, so games end sooner. | off |
+| P3 | **Value target mixing** | Train value on `(1−λ)·z + λ·q_root`: less noise from lucky results | λ = 0 |
+| P3 | **KataGo forced playouts + policy target pruning** | Better exploration at the root without polluting the policy target | off |
+
+## 11. Training
+
+- **Generation** = `games_per_generation` new self-play games (5000 at scale, about 160k
+  samples with PCR) → train → candidate checkpoint → gating.
+- **Replay window** (KataGo): `window(N) = c·(1 + β·((N/c)^α − 1)/α)`, with c = 250k,
+  α = 0.75, β = 0.4, clamped to [100k, 2M] samples and never more than N. Held in RAM.
+- **Steps per generation** = `new_samples × target_sample_reuse / batch_size` (reuse 4, batch
+  1024 → about 625 steps for 160k samples).
+- **Loss** = `CE(π, softmax(policy masked to legal))` + `1.0 · CE(z_wdl, softmax(wdl))`
+  (+ `0.1 · Huber(moves_left)`), with AdamW weight decay 0.01 (ResNet: 1e-4).
+- **Optimiser and LR:** AdamW, LR 5e-4 for the transformer (1e-3 for the ResNet), linear
+  warm-up for 1000 steps, then constant. Drop the LR ×0.3 by editing the config when the
+  ladder flattens (Leela-style manual drops). Gradient clipping at 1.0.
+- **Checkpointing:** every generation, plus every ~10 minutes during long training. Files are
+  written atomically. `state.json` records the loop stage, so `chesszero loop` resumes after
+  a crash or reboot.
+- **Determinism:** seeds for Python, numpy, torch and each `SelfPlayManager` are derived from
+  `run.seed` and the generation number. Results won't be bit-exact on GPU, but runs are
+  reproducible in distribution.
+
+## 12. Evaluation: gating, ladder, anchor
+
+### Gating (each generation)
+
+| Mode | Rule | Pros | Cons |
+|---|---|---|---|
+| `gate` (AlphaGo Zero, **v1 default**) | Promote if the candidate scores ≥ 55% over 400 games at 400 sims | Never regresses; catches bugs | Costs about 10–15% of GPU time; small real gains can be rejected, so progress stalls |
+| `latest` (AlphaZero, Leela) | Always promote unless score < 45% | Faster progress, simpler | Noisy generations can temporarily regress |
+
+Matches: no noise, τ = 0 after 4 seeded random plies, each opening played twice with colours
+swapped. The 55% threshold over 400 games is about 2 standard errors above 50%.
+
+**Policy:** run Phases 2–3 with `gate` (it is the best bug detector). In Phase 4, if 3
+consecutive candidates are rejected while the ladder shows them not weaker (within error
+bars), switch to `latest` with the 45% floor.
+
+### Rating ladder (every 5 generations)
+
+The new checkpoint plays 100 games against each of 6 existing members (nearest in Elo, plus
+gen 0). Ordo fits ratings to all ladder games, with gen 0 = 0 Elo. This is an incremental
+gauntlet rather than a full round-robin, so the cost grows linearly. Output:
+`ladder/progress.json` (§13.4), which feeds the app's progress page.
+
+### Anchor (occasional, measurement only)
+
+Elo against gen 0 is a private scale ("+1500 over random"). To say "about 1800", play 200 games
+against Stockfish with `UCI_LimitStrength=true`, `UCI_Elo=1800` (fixed movetime), at fixed
+ChessZero settings (800 nodes). Stockfish's `UCI_Elo` is calibrated to a computer-chess
+rating list, not to FIDE or Lichess ratings, so report it as "≈ X on Stockfish's UCI_Elo
+scale". **These games are never used for training** (pure zero).
+
+## 13. File formats
+
+### 13.1 Training data chunk (`.npz`, `DATA_FORMAT_VERSION = 1`)
+
+Path: `runs/<run>/selfplay/gen_<G:05d>/chunk_<K:06d>.npz`, written atomically by
+`chesszero.data.format.write_chunk`. N samples, M policy entries:
+
+| Array | dtype | Shape | Meaning |
+|---|---|---|---|
+| `pieces` | uint64 | (N, 12) | bitboards, planes 0–11, side-to-move view |
+| `meta` | uint8 | (N, 4) | flags, ep_square (255 = none), rule50, reserved |
+| `policy_offsets` | uint32 | (N+1) | sample i → entries `[off[i], off[i+1])` |
+| `policy_index` | uint16 | (M) | policy index (0..1857) of **every legal move** |
+| `policy_prob` | float16 | (M) | search probability (0 = legal but unvisited) |
+| `result` | int8 | (N) | +1 / 0 / −1, side-to-move view |
+| `root_wdl` | float16 | (N, 3) | search W/D/L at the root |
+| `plies_left` | uint16 | (N) | plies until game end |
+| `game_id` | uint32 | (N) | game index within the chunk |
+| `format_version` | uint16 | (1) | 1 |
+| `generation` | uint32 | (1) | generation of the net that played |
+
+Alongside each chunk: `games_<K:06d>.pgn` with headers `[Generation]`, `[Sims]`,
+`[Result]`, `[Termination]` (checkmate / resign / rule / max-plies), `[ResignDisabled]`.
+
+### 13.2 Checkpoint
+
+```
+runs/<run>/checkpoints/gen_00042/
+  model.safetensors  fp32 weights
+  config.json        {"arch": "transformer", "d_model": 256, ..., "encoding_version": 1,
+                      "policy_map_version": 1, "num_planes": 22, "policy_size": 1858,
+                      "chesszero_version": "0.1.0"}
+  meta.json          {"generation": 42, "parent": 41, "games_total": 210000,
+                      "samples_total": 6.7e6, "train_steps_total": 26000,
+                      "gating": {"opponent": 41, "w": 130, "d": 190, "l": 80, "promoted": true},
+                      "created": "2026-12-03T12:00:00Z"}
+  train_state.pt     optimiser + scheduler + RNG + step (only the newest 3 kept)
+runs/<run>/state.json  {"generation": 42, "best_generation": 42, "stage": "selfplay"}
+```
+
+### 13.3 Run directory
+
+```
+runs/<run>/
+  config.yaml            copy of the config used (edits are recorded per generation in meta.json)
+  state.json
+  selfplay/gen_*/        chunks + PGNs
+  checkpoints/gen_*/
+  gating/gen_*.pgn
+  ladder/games.pgn, ratings.csv, progress.json
+  tb/                    TensorBoard logs
+  PAUSE                  create this file to stop cleanly at the next safe point
+```
+
+### 13.4 `progress.json` (ladder → app)
+
+```json
+{"anchor": "gen_00000 = 0", "updated": "2026-12-03T12:00:00Z",
+ "reference": {"engine": "Stockfish UCI_Elo 1800", "score": 0.46, "games": 200, "generation": 120},
+ "entries": [{"generation": 0, "elo": 0.0, "ci95": 0.0, "games_seen": 0, "sample_game_pgn": "..."}]}
+```
+
+### 13.5 Release artefacts (Hugging Face model repo)
+
+```
+README.md                       model card
+gen_00120/model.safetensors     + config.json + model.onnx (fp32) + model.fp16.onnx
+gen_00060/...                   selected earlier generations (or git tags gen-60, gen-120)
+progress.json
+```
+
+ONNX contract: input `planes` float32 [batch, 22, 8, 8] (dynamic batch); outputs `policy`
+[batch, 1858], `wdl` [batch, 3], optional `moves_left` [batch]. Every export is verified
+against PyTorch on 100 positions (max abs diff < 1e-3 in fp32).
+
+## 14. Desktop app
+
+```mermaid
+flowchart LR
+    subgraph Frontend["Svelte UI"]
+        board["Board (cm-chessboard)<br/>drag & drop · legal-move dots · arrows"]
+        evalbar["Eval bar + eval graph"]
+        think["Thinking panel<br/>multi-PV · depth · nodes · nps<br/>policy heatmap toggle"]
+        pick["Opponent picker<br/>generation + nodes/time"]
+        prog["Progress page<br/>Elo vs generation · sample games"]
+    end
+    subgraph Backend["src-tauri (Rust)"]
+        cmds["commands / events"]
+        slotA["engine thread A"]
+        slotB["engine thread B<br/>(engine-vs-engine)"]
+    end
+    eng["cz-engine + cz-infer (ort)<br/>CUDA → DirectML → CPU fallback"]
+    Frontend <--> cmds
+    cmds --> slotA --> eng
+    cmds --> slotB --> eng
+```
+
+- **Threads:** each engine slot runs on its own `std::thread`. The UI talks to it through a
+  channel; a shared `AtomicBool` stops searches. Info events are throttled to 5/s.
+- **Devices:** try the CUDA execution provider (loaded dynamically, so the installer doesn't
+  bundle about 1 GB of CUDA libraries), then DirectML on Windows, then CPU. The UI shows which
+  one is active. On CPU, a small net still searches a few thousand nodes/s (estimate), which is
+  plenty to play against.
+- **Eval display (always from White's view):** if Black is to move, swap W and L first.
+  - W/D/L %: shown directly.
+  - Eval bar height = White's expected score `E = W + D/2` (no centipawns needed).
+  - Centipawns: `cp = ln((1+Q)/(1−Q)) / 0.00368208`, with `Q = W − L`, clamped to ±20.00
+    (`cz_engine::eval`). +1.00 ≈ 59% expected score, +3.00 ≈ 75%. This is a display
+    convention, not Stockfish-comparable.
+  - Eval graph: cp per ply, clipped to ±10.00 for readability.
+- **"Depth" in MCTS:** reported as the average depth of the principal variation's leaf,
+  with `seldepth` = the deepest node reached (Leela convention).
+- **Policy overlay:** arrows (or a square heatmap) for the raw network's top moves, next to
+  the moves the search chose. This shows *intuition vs calculation*.
+- **Packaging:** `tauri-action` in GitHub Actions builds Windows (.msi/.exe), macOS (.dmg) and
+  Linux (.AppImage/.deb) installers. Models are downloaded from Hugging Face on first run
+  (optional) or placed in the models folder.
+
+## 15. Monitoring
+
+TensorBoard scalars (`runs/<run>/tb`), grouped by prefix:
+
+| Group | Metrics | Healthy looks like |
+|---|---|---|
+| `train/` | loss_policy, loss_value, loss_mlh, lr, grad_norm, policy_entropy, kl(π‖p), value_accuracy | losses fall then flatten; entropy falls slowly, not to ~0 |
+| `selfplay/` | games_per_hour, evals_per_sec, avg_plies, draw_rate, decisive_rate, max_plies_rate, resign_rate, resign_false_positive_rate, white_score | draw rate rises gradually (not to > 90% early); FP rate < 5% |
+| `gating/` | score, elo_diff, promoted | mostly promoted early, fewer later |
+| `ladder/` | elo, ci95 | rising curve, flattening over time |
+| `system/` | gpu_util, gpu_mem, gpu_temp, cpu_util, disk_free_gb | GPU > 80% during self-play |
+
+## 16. Licences
+
+| Item | Licence | Use |
+|---|---|---|
+| ChessZero | MIT | — |
+| cozy-chess, PyO3, rust-numpy, ort, Tauri, thiserror, rand | MIT and/or Apache-2.0 | linked |
+| PyTorch, numpy, safetensors, PyYAML, TensorBoard | BSD / Apache-2.0 / MIT | imported |
+| Svelte, cm-chessboard | MIT | bundled in the app |
+| chess.js | BSD-2-Clause | bundled in the app |
+| ONNX Runtime | MIT | loaded by `ort` |
+| Ordo | GPL-3.0 | **external program only** |
+| Stockfish | GPL-3.0 | **external program only** (anchor matches) |
+| Leela Chess Zero, shakmaty, python-chess, chessground | GPL-3.0 | **not used**: read docs and papers, copy no code |
+
+Copying or linking GPL code would make ChessZero a derivative work under the GPL. Running a
+GPL program as a separate process and exchanging text (UCI, PGN) does not.

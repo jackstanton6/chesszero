@@ -1,0 +1,28 @@
+# Tiny transformer (~1.1 M params): Phase 2 "first real loop" and quick experiments.
+# Expect fast self-play (CPU-bound) and a low ceiling (~1200-1500, estimate).
+run:
+  name: tiny-v1
+
+model:
+  arch: transformer
+  d_model: 128
+  n_layers: 6
+  n_heads: 4
+  ffn_dim: 256
+  value_hidden: 64
+
+selfplay:
+  concurrent_games: 512
+  sims_full: 200
+  sims_fast: 40
+  p_full: 0.25
+  games_per_generation: 2000
+
+train:
+  batch_size: 1024
+  lr: 0.001
+
+gating:
+  mode: gate
+  games: 200
+  sims: 200

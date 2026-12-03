@@ -1,0 +1,26 @@
+# ResNet fallback, 10 blocks x 128 filters (~5-7 M params): the control arm of the
+# Phase 4 transformer-vs-ResNet bake-off, and the switch target if the transformer stalls.
+run:
+  name: resnet-v1
+
+model:
+  arch: resnet
+  resnet_blocks: 10
+  resnet_filters: 128
+  value_hidden: 128
+
+selfplay:
+  concurrent_games: 512
+  sims_full: 400
+  sims_fast: 80
+  p_full: 0.25
+  games_per_generation: 5000
+
+train:
+  batch_size: 1024
+  lr: 0.001
+  weight_decay: 0.0001   # BatchNorm nets: keep decoupled decay small
+
+gating:
+  games: 400
+  sims: 400

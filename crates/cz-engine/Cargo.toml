@@ -1,0 +1,12 @@
+[package]
+name = "cz-engine"
+description = "ChessZero engine API for the desktop app: analysis (multi-PV), move choice, checkpoint discovery, eval conversion."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cz-chess.workspace = true
+cz-mcts.workspace = true
+cz-infer.workspace = true

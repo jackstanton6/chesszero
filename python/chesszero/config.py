@@ -1,0 +1,182 @@
+"""Typed experiment configuration loaded from YAML.
+
+Every run is described by one YAML file in ``configs/``. Values not given in the file
+take the defaults below. Unknown keys are an error, so a typo like ``sims_ful`` fails
+loudly instead of being ignored.
+
+Usage::
+
+    cfg = load_config("configs/small.yaml")
+    cfg.selfplay.sims_full  # 400
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+@dataclass
+class RunCfg:
+    name: str = "debug"
+    out_dir: str = "runs"
+    seed: int = 0
+    device: str = "cuda"  # "cuda" or "cpu"
+    max_generations: int = 1000
+    logging: str = "tensorboard"  # see chesszero.metrics
+
+
+@dataclass
+class ModelCfg:
+    arch: str = "transformer"  # "transformer" | "resnet"
+    # Transformer (Leela "BT"-style: one token per square)
+    d_model: int = 256
+    n_layers: int = 10
+    n_heads: int = 8
+    ffn_dim: int = 512
+    # ResNet fallback
+    resnet_blocks: int = 10
+    resnet_filters: int = 128
+    # Heads
+    value_hidden: int = 128
+    moves_left_head: bool = False
+
+
+@dataclass
+class SearchCfg:
+    """Mirrors cz_mcts::SearchConfig."""
+
+    cpuct_init: float = 1.25
+    cpuct_base: float = 19652.0
+    fpu_reduction: float = 0.3
+    dirichlet_alpha: float = 0.3
+    dirichlet_epsilon: float = 0.25
+
+
+@dataclass
+class ResignCfg:
+    enabled_from_generation: int = 10  # value head is unreliable before this
+    threshold: float = -0.9  # resign if root W - L < threshold twice in a row
+    disabled_fraction: float = 0.1  # play these games out to measure false positives
+    max_false_positive_rate: float = 0.05  # move threshold towards -1 if exceeded
+
+
+@dataclass
+class SelfPlayCfg:
+    """Mirrors cz_selfplay::SelfPlayConfig (plus loop-level settings)."""
+
+    concurrent_games: int = 256
+    sims_full: int = 400
+    sims_fast: int = 80
+    p_full: float = 0.25
+    temperature: float = 1.0
+    temperature_plies: int = 30
+    random_opening_plies: int = 4
+    max_plies: int = 450
+    policy_softmax_temp: float = 1.0
+    games_per_generation: int = 5000
+    resign: ResignCfg = field(default_factory=ResignCfg)
+
+
+@dataclass
+class WindowCfg:
+    """Replay-window size grows with total samples (KataGo-style, see train/buffer.py)."""
+
+    min_samples: int = 100_000
+    max_samples: int = 2_000_000
+    c: int = 250_000
+    alpha: float = 0.75
+    beta: float = 0.4
+
+
+@dataclass
+class TrainCfg:
+    batch_size: int = 1024
+    optimizer: str = "adamw"
+    lr: float = 1e-3
+    warmup_steps: int = 500
+    weight_decay: float = 0.01
+    grad_clip: float = 1.0
+    target_sample_reuse: float = 4.0  # avg times each new sample is trained on
+    value_loss_weight: float = 1.0
+    moves_left_loss_weight: float = 0.1
+    value_q_mix: float = 0.0  # 0 = pure game result; 0.25 mixes in root search Q
+    precision: str = "bf16"  # "bf16" | "fp16" | "fp32"
+    compile: bool = False  # torch.compile: measure before enabling (see FEASIBILITY.md)
+    window: WindowCfg = field(default_factory=WindowCfg)
+
+
+@dataclass
+class GatingCfg:
+    mode: str = "gate"  # "gate": promote only if score >= threshold; "latest": always promote
+    games: int = 400
+    threshold: float = 0.55
+    sims: int = 400
+    regression_floor: float = 0.45  # in "latest" mode, still reject a net scoring below this
+
+
+@dataclass
+class AnchorCfg:
+    """Optional calibration against a reference engine. Measurement only, never training data."""
+
+    enabled: bool = False
+    engine_path: str = "stockfish"
+    uci_elo: int = 1800
+    games: int = 200
+    our_nodes: int = 800
+    their_movetime_ms: int = 100
+
+
+@dataclass
+class LadderCfg:
+    every_n_generations: int = 5
+    opponents_per_entrant: int = 6
+    games_per_pair: int = 100
+    sims: int = 200
+    ordo_path: str = "ordo"
+    anchor: AnchorCfg = field(default_factory=AnchorCfg)
+
+
+@dataclass
+class Config:
+    run: RunCfg = field(default_factory=RunCfg)
+    model: ModelCfg = field(default_factory=ModelCfg)
+    search: SearchCfg = field(default_factory=SearchCfg)
+    selfplay: SelfPlayCfg = field(default_factory=SelfPlayCfg)
+    train: TrainCfg = field(default_factory=TrainCfg)
+    gating: GatingCfg = field(default_factory=GatingCfg)
+    ladder: LadderCfg = field(default_factory=LadderCfg)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+def _build[T](cls: type[T], data: Any, path: str) -> T:
+    """Recursively build dataclass ``cls`` from a dict, rejecting unknown keys."""
+    data = data or {}
+    if not isinstance(data, dict):
+        raise TypeError(f"{path or 'config'}: expected a mapping, got {type(data).__name__}")
+    known = {f.name for f in dataclasses.fields(cls)}  # type: ignore[arg-type]
+    unknown = set(data) - known
+    if unknown:
+        raise KeyError(f"{path or 'config'}: unknown key(s) {sorted(unknown)}")
+    defaults = cls()
+    kwargs: dict[str, Any] = {}
+    for name, value in data.items():
+        default = getattr(defaults, name)
+        if dataclasses.is_dataclass(default):
+            kwargs[name] = _build(type(default), value, f"{path}.{name}".lstrip("."))
+        else:
+            kwargs[name] = value
+    return cls(**kwargs)
+
+
+def load_config(path: str | Path) -> Config:
+    """Load a YAML config file into a :class:`Config`."""
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return _build(Config, data, "")

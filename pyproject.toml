@@ -1,0 +1,50 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "chesszero"
+version = "0.1.0"
+description = "A chess AI that learns only by playing against itself (AlphaZero-style), with a Rust engine core and PyTorch training."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    # >=2.7 is the first stable release with CUDA 12.8 wheels (Blackwell / RTX 50xx).
+    # Install the CUDA build explicitly; see README "Quick start".
+    "torch>=2.7",
+    "pyyaml>=6.0",
+    "safetensors>=0.4",
+    "tensorboard>=2.17",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.8", "maturin>=1.9,<2"]
+# Phase 5-6: ONNX export and checking it. Use onnxruntime-gpu for CUDA checks.
+export = ["onnx>=1.17", "onnxscript>=0.1", "onnxruntime>=1.20"]
+# Phase 6: publishing to the Hugging Face Hub.
+hf = ["huggingface_hub>=0.26"]
+
+[project.scripts]
+chesszero = "chesszero.cli:main"
+
+[tool.maturin]
+python-source = "python"
+module-name = "chesszero._core"
+manifest-path = "crates/cz-py/Cargo.toml"
+features = ["pyo3/extension-module"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["python", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+markers = [
+    "phase(n): test needs the Phase-n implementation; runs when CHESSZERO_PHASE >= n",
+]

@@ -1,0 +1,12 @@
+[package]
+name = "cz-selfplay"
+description = "ChessZero self-play: many concurrent games sharing batched network evaluations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cz-chess.workspace = true
+cz-mcts.workspace = true
+rand.workspace = true

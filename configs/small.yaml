@@ -1,0 +1,44 @@
+# Small transformer (~5.7 M params): the recommended v1 "real run" (Phase 4).
+run:
+  name: small-v1
+
+model:
+  arch: transformer
+  d_model: 256
+  n_layers: 10
+  n_heads: 8
+  ffn_dim: 512
+  value_hidden: 128
+  moves_left_head: false   # optional experiment later
+
+selfplay:
+  concurrent_games: 512
+  sims_full: 400
+  sims_fast: 80
+  p_full: 0.25
+  temperature_plies: 30
+  random_opening_plies: 4
+  max_plies: 450
+  games_per_generation: 5000
+  resign:
+    enabled_from_generation: 10
+    threshold: -0.9
+    disabled_fraction: 0.1
+
+train:
+  batch_size: 1024
+  lr: 0.0005          # transformers usually want a lower LR than ResNets
+  warmup_steps: 1000
+  target_sample_reuse: 4.0
+  precision: bf16
+
+gating:
+  mode: gate
+  games: 400
+  threshold: 0.55
+  sims: 400
+
+ladder:
+  every_n_generations: 5
+  games_per_pair: 100
+  sims: 200

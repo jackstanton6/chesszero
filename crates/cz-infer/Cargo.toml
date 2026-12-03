@@ -1,0 +1,19 @@
+[package]
+name = "cz-infer"
+description = "ChessZero neural-network inference inside Rust (ONNX Runtime via the `ort` crate), used by the app and optionally by self-play."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Enable ONNX Runtime. Off by default so CI and Phase 1-2 builds don't download it.
+# Phase 5: `cargo build -p cz-infer --features ort`
+ort = ["dep:ort"]
+
+[dependencies]
+cz-chess.workspace = true
+cz-mcts.workspace = true
+thiserror.workspace = true
+ort = { workspace = true, optional = true }

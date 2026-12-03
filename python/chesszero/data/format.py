@@ -1,0 +1,134 @@
+"""Training-data chunk format (.npz).
+
+Self-play writes finished games in *chunks*: one compressed ``.npz`` file per batch of
+games, under ``runs/<run>/selfplay/gen_<G:05d>/chunk_<K:06d>.npz``. A chunk holds ``N``
+samples (positions) and ``M`` policy entries in total (spec: docs/ARCHITECTURE.md,
+"Training data format"):
+
+=================  ==========  ===============================================
+array              dtype       shape / meaning
+=================  ==========  ===============================================
+pieces             uint64      (N, 12) bitboards, side-to-move view (planes 0-11)
+meta               uint8       (N, 4)  [flags, ep_square (255 = none), rule50, 0]
+policy_offsets     uint32      (N+1,)  sample i's entries are [off[i], off[i+1])
+policy_index       uint16      (M,)    index into the 1858-move policy
+policy_prob        float16     (M,)    search probability (0 allowed = legal, unvisited)
+result             int8        (N,)    +1 / 0 / -1 from side-to-move view
+root_wdl           float16     (N, 3)  root search W, D, L when the move was chosen
+plies_left         uint16      (N,)    plies until the game ended
+game_id            uint32      (N,)    game number within this chunk
+format_version     uint16      (1,)    DATA_FORMAT_VERSION
+generation         uint32      (1,)    generation of the net that played these games
+=================  ==========  ===============================================
+
+Typical size: ~250 bytes/sample raw, roughly half that compressed (estimate; measure
+in Phase 3).
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+
+from chesszero.constants import DATA_FORMAT_VERSION, POLICY_SIZE
+
+_DTYPES = {
+    "pieces": np.uint64,
+    "meta": np.uint8,
+    "policy_offsets": np.uint32,
+    "policy_index": np.uint16,
+    "policy_prob": np.float16,
+    "result": np.int8,
+    "root_wdl": np.float16,
+    "plies_left": np.uint16,
+    "game_id": np.uint32,
+}
+
+
+@dataclass
+class ChunkArrays:
+    pieces: np.ndarray
+    meta: np.ndarray
+    policy_offsets: np.ndarray
+    policy_index: np.ndarray
+    policy_prob: np.ndarray
+    result: np.ndarray
+    root_wdl: np.ndarray
+    plies_left: np.ndarray
+    game_id: np.ndarray
+
+    @property
+    def num_samples(self) -> int:
+        return int(self.pieces.shape[0])
+
+    def validate(self) -> None:
+        """Raise ``ValueError`` if shapes, dtypes or values are inconsistent."""
+        n = self.num_samples
+        for f in fields(self):
+            arr = getattr(self, f.name)
+            if arr.dtype != _DTYPES[f.name]:
+                raise ValueError(f"{f.name}: dtype {arr.dtype}, expected {_DTYPES[f.name]}")
+        expected = {
+            "pieces": (n, 12),
+            "meta": (n, 4),
+            "policy_offsets": (n + 1,),
+            "result": (n,),
+            "root_wdl": (n, 3),
+            "plies_left": (n,),
+            "game_id": (n,),
+        }
+        for name, shape in expected.items():
+            if getattr(self, name).shape != shape:
+                raise ValueError(f"{name}: shape {getattr(self, name).shape}, expected {shape}")
+        m = int(self.policy_offsets[-1]) if n else 0
+        if self.policy_index.shape != (m,) or self.policy_prob.shape != (m,):
+            raise ValueError("policy_index/policy_prob length must equal policy_offsets[-1]")
+        if np.any(np.diff(self.policy_offsets.astype(np.int64)) < 1):
+            raise ValueError("every sample needs at least one policy entry (a legal move)")
+        if m and int(self.policy_index.max()) >= POLICY_SIZE:
+            raise ValueError("policy_index out of range")
+        if not np.isin(self.result, (-1, 0, 1)).all():
+            raise ValueError("result must be -1, 0 or +1")
+
+
+def write_chunk(path: str | Path, chunk: ChunkArrays, generation: int) -> None:
+    """Validate and write ``chunk`` atomically (temp file + rename), so a crash or
+    Ctrl-C never leaves a half-written chunk that training would later read."""
+    chunk.validate()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + ".tmp.npz")
+    arrays = {f.name: getattr(chunk, f.name) for f in fields(chunk)}
+    np.savez_compressed(
+        tmp,
+        **arrays,
+        format_version=np.array([DATA_FORMAT_VERSION], dtype=np.uint16),
+        generation=np.array([generation], dtype=np.uint32),
+    )
+    os.replace(tmp, path)
+
+
+def read_chunk(path: str | Path) -> tuple[ChunkArrays, int]:
+    """Read a chunk; returns ``(arrays, generation)``. Rejects other format versions."""
+    with np.load(path) as z:
+        version = int(z["format_version"][0])
+        if version != DATA_FORMAT_VERSION:
+            raise ValueError(f"{path}: format version {version}, expected {DATA_FORMAT_VERSION}")
+        chunk = ChunkArrays(**{name: z[name] for name in _DTYPES})
+        generation = int(z["generation"][0])
+    chunk.validate()
+    return chunk, generation
+
+
+def unpack_planes(pieces: np.ndarray, meta: np.ndarray) -> np.ndarray:
+    """Expand compact samples into float32 planes of shape (N, 22, 8, 8).
+
+    Must produce exactly what Rust's ``EncodedPosition::write_planes`` produces.
+
+    TODO(phase2): implement (a vectorised numpy version is fine at first; move it to
+    the GPU with torch bit operations in Phase 3 if profiling says so).
+    """
+    raise NotImplementedError("phase 2: unpack bitboards into planes")

@@ -1,0 +1,39 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+# Built extension module (maturin develop / editable install)
+python/chesszero/*.pyd
+python/chesszero/*.so
+
+# Training runs, data, models (large; never commit)
+/runs/
+/data/
+*.npz
+*.pt
+*.safetensors
+*.onnx
+*.pgn
+
+# Desktop app
+node_modules/
+/app/dist/
+/app/src-tauri/target/
+/app/src-tauri/gen/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local Claude settings
+.claude/settings.local.json

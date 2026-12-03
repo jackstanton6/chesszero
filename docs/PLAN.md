@@ -1,0 +1,421 @@
+# ChessZero development plan
+
+A phased roadmap for one person working evenings and weekends (about **6–10 hours a week**).
+Each phase is split into **milestones that each teach one new thing** before the next
+builds on it. Every phase ends with **exit criteria you can test**, mostly by switching on
+tests that already exist in the repository.
+
+| Phase | Theme | One-line goal | Your time | Calendar (est.) |
+|---|---|---|---|---|
+| 0 | Foundations | Tools work, CI is green, you can read the code | 6–12 h | 1–2 weeks |
+| 1 | Chess core in Rust | Correct rules, encodings, bindings, a pure-MCTS player | 30–50 h | 4–6 weeks |
+| 2 | Tiny end-to-end loop | The full AlphaZero loop runs and learns *something* | 30–50 h | 4–6 weeks |
+| 3 | Throughput | Self-play fast enough for a real run; real numbers in FEASIBILITY.md | 15–30 h | 2–4 weeks |
+| 4 | The real run | A small transformer reaches club level; Elo ladder | 20–40 h (+ weeks of GPU) | 6–12 weeks |
+| 5 | Desktop app | Play, analyse and compare generations natively | 30–60 h | 4–8 weeks (overlaps Phase 4) |
+| 6 | Release | Weights on Hugging Face, installers on GitHub, a write-up | 8–16 h | 1–2 weeks |
+
+**Total: roughly 5–9 months.** Phase 5 overlaps Phase 4 because the GPU trains unattended
+while you build the app.
+
+```mermaid
+gantt
+    dateFormat  YYYY-MM-DD
+    axisFormat  %b
+    section Build
+    Phase 0 Foundations      :p0, 2026-12-07, 10d
+    Phase 1 Chess core       :p1, after p0, 35d
+    Phase 2 Tiny loop        :p2, after p1, 35d
+    Phase 3 Throughput       :p3, after p2, 21d
+    section Run
+    Phase 4 Real run (GPU)   :p4, after p3, 70d
+    section App and release
+    Phase 5 Desktop app      :p5, after p3, 50d
+    Phase 6 Release          :p6, after p4, 10d
+```
+
+(The dates are illustrative; slip them freely. This is a hobby.)
+
+### How to use this plan
+
+- Work one milestone at a time. Read the matching section of [LEARNING.md](LEARNING.md)
+  *first*, then build.
+- **"Phase n is done"** means: `CHESSZERO_PHASE=n pytest` passes, `cargo test --workspace --exclude cz-py -- --include-ignored phase<n>` passes (and all earlier phases'
+  tests still pass), and the exit criteria below are ticked.
+- Keep a `docs/JOURNAL.md` with a dated line per session: what you did, what broke, what you
+  measured. It is the best debugging tool for RL and the raw material for the write-up.
+- When stuck for more than two sessions on one thing, use the simplification ladder at the
+  end of this document.
+
+---
+
+## Phase 0: Foundations
+
+**Goal:** a working toolchain on Windows with the RTX 5070 Ti, green CI, and a mental model
+of the repository.
+
+### Milestones
+
+| # | Milestone | Teaches |
+|---|---|---|
+| 0.1 | Toolchain installed and verified | Rust, uv, CUDA on Blackwell |
+| 0.2 | The repo builds and tests pass locally and in CI | cargo, maturin, pytest, GitHub Actions |
+| 0.3 | Code-reading checkpoint | How the pieces fit together |
+
+### Tasks
+
+- [ ] Update the NVIDIA driver (this machine has 616.92 ✓; Blackwell needs ≥ 570) and keep
+      the CUDA 12.8 toolkit (installed ✓; only needed for building GPU code, since PyTorch
+      wheels bundle their own CUDA runtime).
+- [ ] `rustup update stable`; confirm `cargo clippy` and `cargo fmt` work.
+- [ ] `uv venv --python 3.13`, install PyTorch from the **cu128 (or newer) index**, then
+      `uv pip install -e ".[dev]"`.
+- [ ] `python scripts/check_env.py`: all `[ok]`, including "sm_120 kernels present".
+- [ ] `cargo test --workspace --exclude cz-py` and `pytest`: green.
+- [ ] Create a GitHub repository, push, and confirm the CI workflow is green. Replace
+      `YOUR-GITHUB-USER` in `Cargo.toml`.
+- [ ] Read README → ARCHITECTURE §1–§5 → the `lib.rs` of every crate → `selfplay/driver.py`.
+      Write a half-page summary in your own words in `docs/JOURNAL.md`.
+- [ ] Learning checkpoint: Rust Book ch. 1–10 (LEARNING.md, Phase 0).
+
+### You will learn
+How a mixed Rust/Python project is built (Cargo workspace, PyO3 extension, maturin as the
+build backend), how CUDA versions interact (driver ≥ runtime; Blackwell = sm_120 =
+CUDA 12.8+), and how CI keeps you honest.
+
+### Exit criteria
+- `check_env.py` passes, with a bf16 matmul throughput figure noted in the JOURNAL.
+- CI green on GitHub for a trivial commit.
+- You can explain, without notes, what `prepare_batch` and `apply_batch` do.
+
+### Risks
+| Risk | Mitigation |
+|---|---|
+| A CPU-only or old-CUDA PyTorch wheel gets installed ("no kernel image is available") | Always install torch from the `cu128`+ index; `check_env.py` checks for sm_120 |
+| maturin build fails on Windows (MSVC missing) | Install the "Desktop development with C++" workload of Visual Studio Build Tools |
+| Python 3.14 is too new for some wheel | Use 3.13 for the venv (uv downloads it) |
+
+**Time:** 6–12 h.
+
+---
+
+## Phase 1: Chess core in Rust
+
+**Goal:** correct chess rules, the encodings the network will see, Python bindings, and two
+sanity-check players: random and pure MCTS with random rollouts.
+
+### Milestones
+
+| # | Milestone | Teaches | Code |
+|---|---|---|---|
+| 1.1 | Rules wrapper + perft | Rust ownership/borrowing, `Vec`, tests; what perft is | `board.rs`, `perft.rs`, `tests/perft.rs` |
+| 1.2 | Repetitions, outcomes, UCI conversion | Zobrist hashing, draw rules, castling edge cases | `board.rs` |
+| 1.3 | Board → planes encoding | Bitboards, bit tricks, the mirrored perspective | `encode.rs` |
+| 1.4 | Move ↔ policy index | Enumerating move geometry, lookup tables, `OnceLock` | `policy_map.rs` |
+| 1.5 | MCTS on tic-tac-toe | UCT/PUCT, arena trees in Rust, perspective flipping | `cz-mcts/search.rs`, `tests/tictactoe.rs` |
+| 1.6 | Pure MCTS for chess + PyO3 | Rollout evaluator, `Game` for chess, Python bindings | `evaluator.rs`, `cz-py` |
+
+### Tasks
+- [ ] 1.1 Implement `perft`. Run `cargo test -p cz-chess --release -- --include-ignored phase1_perft`.
+- [ ] 1.2 Implement `repetitions`, `outcome`, `to_uci`, `parse_uci` (watch cozy-chess's
+      king-takes-rook castling).
+- [ ] 1.3 Implement `EncodedPosition::from_position` and `write_planes`. Add a test that
+      the all-ones plane is all ones and that piece planes contain exactly 32 bits at startpos.
+- [ ] 1.4 Generate the 1858 table. Tests: bijection; every legal move in perft positions up to
+      depth 3 maps to `Some(index)`; side-to-move mirroring round-trips.
+- [ ] 1.5 Implement `select_leaf`, `apply`, `root_visits`; make both tic-tac-toe tests pass;
+      add "MCTS never loses to random over 200 tic-tac-toe games".
+- [ ] 1.6 Implement `RolloutEvaluator`; write `scripts/play_pure_mcts.py` (or a Rust example)
+      in which pure MCTS (1000 rollouts/move) plays a random mover for 100 games.
+- [ ] Expose `legal_moves`, `perft` and an `encode_fen` helper in `_core`;
+      `CHESSZERO_PHASE=1 pytest` passes.
+- [ ] *Optional side quest:* write your own magic- or PEXT-bitboard move generator in a
+      `cz-movegen` crate and check it against cozy-chess with the same perft suite.
+
+### You will learn
+Rust fundamentals in a real setting; how chess engines represent boards (bitboards); why perft
+exists; MCTS from first principles, before any neural network is involved; how Python calls Rust.
+
+### Exit criteria
+- The perft suite (6 positions, depth 4–5) passes in release mode, in < 10 s.
+- `cargo test --workspace --exclude cz-py -- --include-ignored phase1` passes.
+- `CHESSZERO_PHASE=1 pytest` passes.
+- Pure MCTS beats the random mover by ≥ 95% score over 100 games (it should be about 100%).
+- The policy-map tests prove that every legal move in the test positions is representable.
+
+### Risks
+| Risk | Mitigation |
+|---|---|
+| Borrow checker fights with trees | Arena + indices (already designed); never hold `&mut Node` across calls |
+| Sign/perspective bug in backup | Tic-tac-toe tests catch it; write the convention on a sticky note |
+| Castling/en-passant encoding mistakes | Mirror-symmetry test (already in `encode.rs`) plus perft positions 2–5 |
+| Spending months on a custom movegen | It is optional; timebox it to 2 weekends |
+
+**Time:** 30–50 h.
+
+---
+
+## Phase 2: Tiny end-to-end loop
+
+**Goal:** the full self-play → train → evaluate loop runs and demonstrably learns. This phase
+is about **correctness, not strength**.
+
+### Milestones
+
+| # | Milestone | Teaches |
+|---|---|---|
+| 2.1 | PyTorch basics: tiny transformer forward/backward on random data | tensors, `nn.Module`, autocast, optimisers |
+| 2.2 | *(Optional, recommended)* AlphaZero on tic-tac-toe | the loop on a game that trains in minutes |
+| 2.3 | Self-play driver for chess (design A) | batching across games, the data format |
+| 2.4 | Replay buffer + loss + trainer + checkpoints | supervised learning from self-generated data |
+| 2.5 | Matches and gating | measuring strength statistically |
+| 2.6 | `chesszero loop` with resume | long-running, crash-safe processes |
+
+### Tasks
+- [ ] 2.1 Implement `ChessTransformer` (start with `nn.TransformerEncoderLayer`,
+      `norm_first=True`), then `test_transformer_shapes`. Overfit a single batch of 64
+      random targets to near-zero loss (this proves the gradients flow).
+- [ ] 2.2 Optional: add a `Game` impl for tic-tac-toe in Python-callable form (or a small
+      pure-Python loop) with a 2-layer MLP; train until it never loses to perfect play.
+      Half a weekend, and it de-risks everything after it.
+- [ ] 2.3 Implement `SelfPlayManager::prepare_batch / apply_batch / drain_finished`, Dirichlet
+      noise, temperature, `legal_move_priors`, `max_plies`, PGN writing, and the Python driver.
+- [ ] 2.4 Implement `unpack_planes` (test it against Rust `write_planes` via `encode_fen`),
+      `ReplayBuffer`, `chesszero_loss`, `train_generation`, `save/load_checkpoint`.
+- [ ] 2.5 Implement `play_match`; gating with `mode: gate`.
+- [ ] 2.6 Wire up `chesszero loop` with `state.json` and a `PAUSE` file; kill the process in
+      the middle of training and confirm it resumes.
+- [ ] Run `configs/debug.yaml` for a few generations (CPU OK), then `configs/tiny.yaml` on
+      the GPU for ~10 generations (one or two evenings of GPU time).
+
+### You will learn
+PyTorch from the ground up, the AlphaZero algorithm end to end, and how to tell whether an RL
+system is learning (loss curves are not enough: matches are).
+
+### Exit criteria
+- `CHESSZERO_PHASE=2 pytest` passes, including `unpack_planes` vs Rust consistency.
+- The tiny run produces ≥ 10 generations without manual intervention, and resumes after a
+  forced kill.
+- **Learning is visible:** gen 10 scores ≥ 90% against gen 0 (random) over 200 games, and
+  the policy loss on a held-out chunk is clearly below its gen-1 value.
+- Mate-in-1 sanity check: on 50 mate-in-1 positions you set up by hand (written as FEN, no
+  engine needed), the 200-simulation search finds the mate in ≥ 90%.
+
+### Risks
+| Risk | Mitigation |
+|---|---|
+| "It trains but doesn't improve" (silent bug) | Overfit-one-batch test; the tic-tac-toe loop; the mate-in-1 check; inspect a PGN per generation |
+| Policy target / legal-mask mismatch | The `unpack_planes` vs Rust test; assert that targets sum to 1 |
+| Value perspective bug (learns to lose) | Check `white_score` ≈ balanced; gen 1 vs gen 0 must win |
+| Python/Rust interface churn | Keep `_core.pyi` and ARCHITECTURE §5 updated in the same commit |
+
+**Time:** 30–50 h.
+
+---
+
+## Phase 3: Throughput
+
+**Goal:** make self-play fast enough for Phase 4, and replace the estimates in
+[FEASIBILITY.md](FEASIBILITY.md) with measured numbers.
+
+### Milestones
+
+| # | Milestone | Teaches |
+|---|---|---|
+| 3.1 | Benchmark harness (`scripts/bench_selfplay.py`) | measuring before optimising |
+| 3.2 | Profiling: Rust (`cargo flamegraph`/`samply`), Python (`py-spy`), GPU (`nsys`, `nvidia-smi`) | finding the real bottleneck |
+| 3.3 | Pipeline: double-buffered managers, fixed batch size, pinned memory, GIL release | overlapping CPU and GPU work |
+| 3.4 | Tree reuse, PCR, resign, random openings | the algorithmic speed-ups of §10 |
+| 3.5 | (Optional) `torch.compile` / CUDA graphs; design B via `OrtBackend` | when the easy wins are gone |
+
+### Tasks
+- [ ] Benchmark evals/s and games/hour for tiny, small and ResNet at batch sizes 256, 512 and 1024.
+- [ ] Profile and fix the top bottleneck, re-measure, repeat 2–3 times.
+- [ ] Implement `Search::advance` (tree reuse), resign with disabled fraction, and PCR.
+- [ ] Measure storage per game and the real chunk size.
+- [ ] **Update FEASIBILITY.md** "Measured" columns and the time-to-target estimates.
+
+### You will learn
+Profiling across languages; the CPU/GPU pipeline; why "GPU 100% busy" is the goal and how far
+you can get from it; Amdahl's law in practice.
+
+### Exit criteria
+- The benchmark table is filled in FEASIBILITY.md with measured numbers for ≥ 2 model sizes.
+- GPU utilisation ≥ 80% during self-play with the `small` config (or a written explanation of
+  what limits it).
+- `small` config: ≥ 1,500 games/hour (about the 50% mark of the estimate). If you are below
+  that, revisit the model size before Phase 4.
+- `CHESSZERO_PHASE=3 pytest` passes (add tests for tree reuse and PCR bookkeeping).
+
+### Risks
+| Risk | Mitigation |
+|---|---|
+| Optimising the wrong thing | Profile first; one change at a time; keep a table of measurements |
+| CPU-bound MCTS (GPU idle) | Rayon over game slots; fewer allocations per node; bigger batches |
+| `torch.compile` on Windows breaks | Skip it; it is optional |
+
+**Time:** 15–30 h.
+
+---
+
+## Phase 4: The real run
+
+**Goal:** train the `small` transformer from zero to club level, with gating, a rating
+ladder, and a monitoring dashboard. Include the **transformer-vs-ResNet decision point**.
+
+### Milestones
+
+| # | Milestone | Teaches |
+|---|---|---|
+| 4.1 | Monitoring: TensorBoard groups from ARCHITECTURE §15; a daily 2-minute health check | reading RL training curves |
+| 4.2 | Ladder: Ordo wrapper, `progress.json`, gauntlet scheduling | rating systems |
+| 4.3 | **Bake-off: transformer vs ResNet** (decision point) | controlled experiments |
+| 4.4 | The long run, with resign, LR drops, draw-rate watch | patience and discipline |
+| 4.5 | Anchor against Stockfish UCI_Elo | calibrating claims |
+| 4.6 | *(Optional)* one experiment: Gumbel, moves-left head, value-q mix, or history planes | ablations |
+
+### The transformer vs ResNet decision point (4.3)
+
+Run both `configs/small.yaml` and `configs/resnet.yaml` **from scratch for the same wall-clock
+budget** (about 2–3 days of GPU each, roughly 150–250k games), with identical self-play settings.
+Then compare:
+
+1. Head-to-head: 400 games at **equal nodes** (800) *and* 400 games at **equal time**
+   (100 ms/move).
+2. Ladder Elo of each run's latest generation against the shared gen-0 anchor.
+3. Trend: Elo gained over the last third of the budget.
+
+**Decision rule:**
+- Choose the **transformer** unless the ResNet is ≥ 50 Elo stronger at equal time *and*
+  its trend is at least as steep.
+- Choose the **ResNet** if it wins that comparison; the transformer then becomes a later
+  experiment.
+- **Mid-run stall rule** (whichever is chosen): if ladder Elo gains < 25 over 300k games
+  *after* an LR drop, and value-loss / policy-entropy curves are flat, try one more LR drop.
+  Then, if training a ResNet from that run's replay data (a cheap distillation check) beats
+  the stalled net, switch architecture and continue with the same data.
+
+### Tasks
+- [ ] Implement the ResNet (`test_resnet_shapes`), ladder, Ordo wrapper, UCI client and anchor.
+- [ ] Bake-off and decision (write it up in the JOURNAL with numbers).
+- [ ] Long run: weekly ladder review; LR drop ×0.3 when the ladder flattens; switch gating
+      to `latest` if the rejection rule in ARCHITECTURE §12 fires.
+- [ ] Anchor every ~30 generations: 200 games vs Stockfish `UCI_Elo` 1500/1800/2100 at fixed
+      settings.
+- [ ] Back up `checkpoints/` (weights only) weekly to a second disk.
+
+### You will learn
+How RL training really behaves (plateaus, collapses, recoveries), experiment discipline, and
+how to make honest strength claims.
+
+### Exit criteria
+- `progress.json` shows a monotonic-ish Elo curve over ≥ 50 rated generations.
+- **v1 target:** the best generation scores ≥ 50% against Stockfish `UCI_Elo=1800` at the
+  documented settings (stretch: ≥ 50% vs 2200).
+- The decision record (D6) is updated with the bake-off result.
+
+### Risks
+| Risk | Mitigation |
+|---|---|
+| Draw collapse (both sides shuffle, value → "draw" everywhere) | Random opening plies, Dirichlet noise, `max_plies` check, watch `draw_rate`; lower `temperature_plies` cut-off only later |
+| Value overfitting (value loss on new data ≫ train) | Bigger window, fewer samples per game (PCR), weight decay, `value_q_mix` 0.25 |
+| Resign false positives | 10% disabled games; auto-adjust the threshold |
+| Run dies during a Windows update | Resumable loop; Windows Update active hours; the `PAUSE` file |
+| Plateau at ~1500 | Gating → latest; LR drop; then the medium model |
+
+**Time:** 20–40 h of your time; 6–12 weeks of GPU time.
+
+---
+
+## Phase 5: Desktop app
+
+**Goal:** a native app to play against any generation, analyse positions with the engine's
+"thinking" visible, watch two generations play, and see the training progress.
+
+Before writing UI code, create a short `DESIGN.md` (colours, type scale, spacing as CSS
+custom properties) so every component draws from one set of tokens.
+
+### Milestones
+
+| # | Milestone | Teaches |
+|---|---|---|
+| 5.1 | Tauri + Svelte hello world; a board you can move pieces on (chess.js legality) | Tauri commands, Svelte components |
+| 5.2 | ONNX export (verified) + `OrtBackend` + `Engine::analyse` in `cz-engine` | ONNX, ORT providers, Rust threads/channels |
+| 5.3 | Play vs engine: opponent picker (generation + nodes/time) | Tauri events, state management |
+| 5.4 | Eval bar, W/D/L %, centipawns, eval graph | translating model outputs for humans |
+| 5.5 | Thinking panel: multi-PV, depth, nodes, nps; policy arrows/heatmap toggle | virtual loss and single-tree batching |
+| 5.6 | Engine vs engine with live evals | two engine slots |
+| 5.7 | Training progress page (Elo chart + sample game per generation) | data visualisation |
+| 5.8 | PGN/FEN import/export, move-list navigation, CPU fallback, settings | polish |
+
+### Exit criteria
+- `cargo test -p cz-engine` covers `analyse` with `DummyBackend` (multi-PV sorted by visits,
+  `stop` works, info throttled).
+- The app runs on this PC on GPU and with `device: cpu`; the UI shows which device is in use.
+- You can play a full game against gen N, import a PGN, step through it with the eval graph,
+  and watch gen A vs gen B.
+- Accessibility basics: keyboard move entry (type UCI/SAN), visible focus, sufficient contrast.
+
+### Risks
+| Risk | Mitigation |
+|---|---|
+| ORT CUDA provider doesn't support sm_120 yet | CPU first (fine for small nets); DirectML; or a newer ORT build |
+| Frontend scope creep | Ship 5.1–5.4 first; 5.5–5.8 are increments |
+| Two rule engines (chess.js + Rust) disagree | Rust is the authority for engine moves; test PGNs from self-play load in chess.js |
+
+**Time:** 30–60 h (overlaps Phase 4).
+
+---
+
+## Phase 6: Release
+
+### Tasks
+- [ ] `chesszero export` → `model.safetensors` + `config.json` + `model.onnx` (+ fp16) per
+      selected generation; verification against PyTorch.
+- [ ] Hugging Face model repo: model card (`export/model_card.py`), one subfolder per selected
+      generation (or tags `gen-60`, `gen-120`), `progress.json`.
+- [ ] *(Optional)* Self-play games as a Hugging Face dataset (PGN + the `.npz` schema
+      documented), licensed like the weights.
+- [ ] GitHub Actions release workflow with `tauri-apps/tauri-action` (Windows, macOS, Linux)
+      triggered by tags `v*`; attach installers to a GitHub Release.
+- [ ] Write-up / blog post: what was built, the curves, what failed, compute used.
+
+### Model card checklist
+Training method (pure self-play, no human or engine data) · architecture and parameter count
+· compute (GPU, hours, games, generations) · Elo ladder chart and anchored estimates with
+error bars and settings · limitations (no tablebases, no opening book, Elo-scale caveats,
+weak at very low nodes) · intended use (study, play, research; not for cheating) · licence
+(MIT) · citations.
+
+### Exit criteria
+- `pip`-free reproduction: a stranger can download the app, then a model from HF, and play.
+- The HF card renders, with the chart and numbers.
+- A GitHub release with three installers produced by CI.
+
+**Time:** 8–16 h.
+
+---
+
+## Decision points at a glance
+
+| When | Decision | Rule |
+|---|---|---|
+| Phase 3 end | Design A → B? | B only if GPU < 70% busy *and* > 15% of time in Python glue |
+| Phase 3 end | Which model size for Phase 4? | `small` if ≥ 1,500 games/h; otherwise `tiny` + ResNet comparison |
+| Phase 4.3 | Transformer vs ResNet | Bake-off rule above |
+| Phase 4 run | Gate vs latest | 3 consecutive rejections not supported by the ladder → latest |
+| Phase 4 run | LR drop | Ladder flat for ~20 generations → LR × 0.3 |
+| Phase 4 run | Bigger model | `small` plateaus below target after 2 LR drops → `medium`, warm-started on the same replay data |
+
+## When you get stuck: the simplification ladder
+
+Climb down one rung at a time:
+
+1. **Shrink the problem:** tic-tac-toe instead of chess; `debug.yaml` instead of `small.yaml`.
+2. **Drop concurrency:** 1 game, 1 thread, batch size 1, until correct, then scale up.
+3. **Drop the transformer:** use the ResNet (more forgiving, well documented).
+4. **Drop PCR/resign/reuse:** plain AlphaZero settings (800 sims, no tricks), slower but simpler.
+5. **Drop the app's GPU path:** CPU ONNX only.
+6. **Drop Tauri:** a minimal web page served locally, talking to a tiny Rust HTTP server.
+7. **Ask for help:** Leela Chess Zero Discord, r/reinforcementlearning, the PyO3 and Tauri
+   GitHub discussions, with a minimal reproduction.

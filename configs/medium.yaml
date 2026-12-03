@@ -1,0 +1,28 @@
+# Medium transformer (~15 M params): for pushing past ~2000 if `small` saturates.
+# About 3x slower self-play per position than `small` (estimate; see FEASIBILITY.md).
+run:
+  name: medium-v1
+
+model:
+  arch: transformer
+  d_model: 384
+  n_layers: 12
+  n_heads: 12
+  ffn_dim: 768
+  value_hidden: 128
+
+selfplay:
+  concurrent_games: 512
+  sims_full: 400
+  sims_fast: 80
+  p_full: 0.25
+  games_per_generation: 5000
+
+train:
+  batch_size: 1024
+  lr: 0.0003
+  warmup_steps: 2000
+
+gating:
+  games: 400
+  sims: 400

@@ -1,0 +1,12 @@
+[package]
+name = "cz-chess"
+description = "ChessZero chess core: rules (via cozy-chess), board->tensor encoding, move<->policy-index mapping, perft."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cozy-chess.workspace = true
+cz-mcts.workspace = true
+thiserror.workspace = true
