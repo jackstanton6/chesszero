@@ -48,7 +48,7 @@ flowchart TB
         driver["selfplay.driver<br/>batches → PyTorch → back"]
         model["model<br/>transformer / ResNet"]
         train["train<br/>buffer · loss · trainer · checkpoints"]
-        evals["eval<br/>gating · ladder (Ordo) · anchor (UCI)"]
+        evals["eval<br/>gating · ladder · anchor (Stockfish, UCI)"]
         export["export<br/>safetensors · ONNX · model card"]
     end
     subgraph Disk["runs/&lt;name&gt;/"]
@@ -84,7 +84,7 @@ imports Python: it runs exported ONNX models natively.
 |---|---|---|---|---|
 | D1 | Move generation | **cozy-chess (MIT)** behind our `Position` wrapper; hand-written bitboards optional | Fast, correct, permissive licence. `shakmaty` is GPL-3.0. Writing a movegen teaches bitboards but doesn't make the AI stronger. | — |
 | D2 | Policy encoding | **1858-move flat index** (Leela-style, our own generator) | Compact, every entry is a possible move, maps naturally onto an attention policy head (from-square × to-square). See §7. | — |
-| D3 | Rust inference | **ort** (ONNX Runtime) | One model format; CUDA/TensorRT/DirectML/CPU providers; small enough to ship. `tch-rs` needs about 2 GB of libtorch tied to one version; `candle` needs nvcc builds for sm_120 and is less tuned. | ORT lacks sm_120 support at Phase 5 (then: CPU first, or candle) |
+| D3 | Rust inference | **ort** (ONNX Runtime) | One model format; CUDA/TensorRT/DirectML/CPU providers; small enough to ship. `tch-rs` needs about 2 GB of libtorch tied to one version; `candle` needs nvcc builds for sm_120 and is less tuned. | ORT lacks sm_120 support at Phase 5 (then: CPU first, or candle). **Phase 5:** ORT 1.31 + DirectML runs on the 5070 Ti (sm_120) and matches PyTorch; CUDA EP not needed |
 | D4 | Self-play design | **A first** (Rust games, PyTorch batches), B optional | One copy of the model, easy debugging; batching keeps Python overhead small. | Phase 3 profiling shows > 15% time in Python glue |
 | D5 | Input history | **Current position only** (22 planes) | Simpler; FEN-started games need no fake history; repetitions and en passant are explicit planes. | A Phase 4 experiment shows history gives > 30 Elo |
 | D6 | Network | **Small transformer**, ResNet fallback | Leela's experience: attention beats convolution per parameter in chess. Fallback reduces the risk of data hunger. | Decision point in PLAN Phase 4 |
@@ -92,7 +92,7 @@ imports Python: it runs exported ONNX models natively.
 | D8 | Frontend | **Svelte 5 + TypeScript**, cm-chessboard (MIT), chess.js (BSD-2) | Least boilerplate. `chessground` is GPL-3.0. | — |
 | D9 | Logging | **TensorBoard** behind `MetricLogger` | Offline, no account, robust for runs lasting weeks. | You want hosted dashboards (Trackio/W&B adapter) |
 | D10 | Licence | **MIT** | Your choice; compatible with all dependencies. | — |
-| D11 | Strength measurement | Gating + **Ordo** ladder, optional Stockfish anchor | As decided. Ordo and Stockfish run as external programs, which raises no licence issue. | — |
+| D11 | Strength measurement | Gating + ladder fitted by our own maximum-likelihood Elo (`eval.rating`, replaced Ordo on 2026-12-04) + Stockfish anchor | Stockfish runs as an external program over UCI, which raises no licence issue. | — |
 | D12 | Data format | `.npz` chunks, compact bitboards, sparse policy | numpy-native, compressed, atomic; Rust can write it later with `ndarray-npy`. | Loading becomes a bottleneck (then: memory-mapped `.npy`) |
 
 ## 3. Components
@@ -108,7 +108,7 @@ imports Python: it runs exported ONNX models natively.
 | `chesszero.model` | python | `ChessNet` interface, `ChessTransformer`, `ChessResNet`, `build_model` | 2, 4 |
 | `chesszero.selfplay` | python | Design-A driver: batches ⇄ PyTorch, writes chunks | 2 |
 | `chesszero.train` | python | `ReplayBuffer` (KataGo window), loss, trainer, checkpoints | 2 |
-| `chesszero.eval` | python | matches, gating, Ordo ladder, UCI client, Elo maths, WDL→cp | 2, 4 |
+| `chesszero.eval` | python | matches, gating, ladder, Stockfish anchor, UCI client, Elo maths and fits, WDL→cp | 2, 4 |
 | `chesszero.export` | python | safetensors + config.json, ONNX, HF model card | 5–6 |
 | `app/` | Tauri | UI + thin Rust backend over `cz-engine` | 5 |
 
@@ -216,40 +216,46 @@ help. CUDA graphs (`torch.compile(mode="reduce-overhead")`) were tried too: +5% 
 | `.set_resign(enabled, threshold)` | `-> None` | resignation settings between generations, from the next move on; resets live games' low-value streaks |
 | `.num_slots`, `.active_games` | properties `-> int` | game slots, and slots with a game in progress (below `num_slots` only with `max_games`) |
 | `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `moves_san`, `result_str`, `termination`, `resigned`, `resign_disabled`, `would_have_resigned`, `random_opening_plies`, `game_index`, `fresh_sims`, `searches` |
-| `PositionSearch(fens, sims, policy_softmax_temp=1.0, **search)` | class | one noise-free search per FEN; `prepare_batch` (compact) / `apply_batch` / `results()` (best move, visits, q) |
+| `PositionSearch(fens, sims, policy_softmax_temp=1.0, leaves_per_search=1, **search)` | class | one noise-free search per FEN; `prepare_batch` (compact, up to `leaves_per_search` leaves per search under virtual loss) / `apply_batch` / `results()` (best move, visits, q) |
 
 Rules: no Python call per node; numpy arrays in and out; panics in Rust surface as Python
 exceptions (PyO3 converts them), so a `todo!()` fails loudly instead of corrupting data.
 
 ### Python → app: files
 
-The app never talks to Python. It reads:
-- `models/gen_XXXXX/model.onnx` + `config.json` + `meta.json` (produced by `chesszero export`)
-- `models/progress.json` (produced by `chesszero ladder`)
+The app never talks to Python. It reads one run's export folder, `models/<run>/` (written
+by `chesszero export --config ... --all`; the app's Settings page points at it):
+- `gen_XXXXX/model.onnx` (+ `model.fp16.onnx` with `--fp16`) + `config.json` + `meta.json`
+  + `reference.json` (PyTorch outputs on fixed FENs, for the Rust ORT test)
+- `progress.json` (`runs/<run>/progress.json`, rebuilt after every gating, ladder and anchor
+  run; copied by `export` when it exists)
 
 ### App frontend ⇄ Tauri backend (Phase 5)
 
-Commands (`invoke`) and events (`listen`). Payloads are JSON (serde).
+Commands (`invoke`) and events (`listen`). Payloads are JSON (serde); typed on the
+frontend in `app/src/lib/api.ts`, implemented in `app/src-tauri/src/lib.rs`.
 
 | Command | Arguments | Returns |
 |---|---|---|
-| `list_checkpoints` | — | `CheckpointInfo[]` (generation, arch, elo?) |
-| `load_engine` | `slot: "a" \| "b"`, `generation`, `device: "auto" \| "gpu" \| "cpu"` | `{ device_used }` |
-| `start_analysis` | `slot`, `fen`, `moves[]`, `limit {nodes \| time_ms \| infinite}`, `multipv` | — (emits events) |
-| `stop_analysis` | `slot` | final `AnalysisInfo` |
-| `engine_move` | `slot`, `fen`, `moves[]`, `limit` | `{ uci, info: AnalysisInfo }` |
-| `raw_policy` | `slot`, `fen`, `moves[]` | `[uci, prob][]` |
-| `start_match` | `white_gen`, `black_gen`, `limit`, `games` | — (emits events) |
+| `get_settings` / `set_settings` | — / `settings { models_dir, device }` | `Settings` (saved as `settings.json` in the app config folder) |
+| `list_checkpoints` | — | `CheckpointInfo[]` (generation, arch, elo?, games_total?, gating?, has_fp16, error?) |
+| `engine_status` | — | `[LoadedEngine \| null, LoadedEngine \| null]` (slots a, b) |
+| `load_engine` | `slot: "a" \| "b"`, `generation`, `device?: "auto" \| "gpu" \| "cpu"` (default: settings) | `LoadedEngine { generation, device, gpu, batch_size }` |
+| `start_analysis` | `slot`, `fen`, `moves[]`, `limit {nodes} \| {time_ms} \| "infinite"`, `multipv` | final `AnalysisInfo` when the search ends (emits `analysis-info` meanwhile) |
+| `stop_analysis` | `slot` | — (stops the running and any queued search of that slot) |
+| `engine_move` | `slot`, `fen`, `moves[]`, `limit` | `{ uci \| null, info: AnalysisInfo }` |
+| `raw_policy` | `slot`, `fen`, `moves[]` | `{ policy: [uci, prob][], wdl_white }` |
+| `start_match` | `request { gen_a, gen_b, limit, games, delay_ms, opening_plies? }` | `MatchSummary { games, a_wins, b_wins, draws, pgn, stopped }` when done |
 | `stop_match` | — | — |
-| `get_progress` | — | contents of `progress.json` |
+| `get_progress` | — | contents of `progress.json`, or `null` |
 
 | Event | Payload |
 |---|---|
 | `analysis-info` | `{ slot, info: AnalysisInfo }`, at most 5 per second |
-| `match-move` | `{ game, ply, uci, info: AnalysisInfo }` |
-| `match-end` | `{ game, result, pgn }` |
+| `match-move` | `{ game, ply, uci, san, white, black, cp_white?, wdl_white?, nodes, nodes_per_sec }` |
+| `match-end` | `{ game, white, black, result, termination, pgn }` |
 
-`AnalysisInfo` = `{ lines: [{ moves[], visits, wdl_white[3], cp_white }], nodes, nodes_per_sec, depth, seldepth, raw_policy: [uci, prob][] }`
+`AnalysisInfo` = `{ lines: [{ moves[], visits, wdl_white[3], cp_white }], nodes, nodes_per_sec, depth, seldepth, time_ms, raw_policy: [uci, prob][] }`
 (Rust type: `cz_engine::AnalysisInfo`).
 
 ## 6. Board encoding
@@ -501,6 +507,20 @@ entirely above the bar (promote) or entirely below it (reject); otherwise it pla
 lopsided matches get shorter, which is most of them early in a run (`small-v1` gen 1 scored
 80%: decided after 100 of 400 games). Matches never reuse search trees.
 
+**Refilled rounds (2026-12-05).** A round's wall time is set by its *longest* game (about 250
+plies against an average of 118), during which only a few games keep the GPU busy. Rounds are
+therefore no longer barriers: as games finish, their slots start the next round's games, and
+a round counts once every game *numbered* below its end has finished (choosing by number,
+never by finishing time, keeps the sample unbiased). Games still running when the match
+stops are discarded. The longest game stays the critical path, so the two other levers
+shorten its moves: fewer simulations, and more leaves per game per batch
+(`gating.max_leaves_per_tree`, matches only; with 8 a 200-sim move is 25 GPU round trips,
+with 32 about 7, at the cost of a little search sharpness for *both* nets). Measured on
+`small-v2` gen 16 vs 15, 200 games at 200 sims: old barrier code 303 s, refilled rounds 244 s,
+plus 32 leaves 151 s; the old setting (100 games at 400 sims) took 275 s. `medium.yaml` uses
+200 sims, 200 games in rounds of 100, 32 leaves. `gating.resign_threshold` can also
+adjudicate hopeless games; it saved little (151 → 149 s) and is off by default.
+
 **Regression rollback.** A rejected candidate is still trained further (AlphaGo Zero), but
 one scoring below `gating.regression_floor` (45%) has regressed, usually from a bad step
 rather than noise. The next train stage then starts again from the best net's weights and
@@ -518,18 +538,33 @@ bars), switch to `latest` with the 45% floor.
 
 ### Rating ladder (every 5 generations)
 
-The new checkpoint plays 100 games against each of 6 existing members (nearest in Elo, plus
-gen 0). Ordo fits ratings to all ladder games, with gen 0 = 0 Elo. This is an incremental
-gauntlet rather than a full round-robin, so the cost grows linearly. Output:
-`ladder/progress.json` (§13.4), which feeds the app's progress page.
+The new checkpoint plays 100 games against each of 6 existing members (nearest in
+generation, plus gen 0); results go to `ladder/pairs.json`. This is an incremental gauntlet
+rather than a full round-robin, so the cost grows linearly.
+
+**Self-play Elo** (`eval.rating`, `eval.progress`). All gating and ladder games are fitted
+together by maximum likelihood under the Elo model (draws as half points, a BayesElo-style
+prior of one virtual draw per pairing so 100% scores stay finite, standard errors from the
+curvature of the log-likelihood), with the run's first generation fixed at 0. With gating
+alone every net met one opponent, so the fit equals the old chained gating Elo; ladder games
+add cross-links that tighten it. Either way it is a **private, inflated scale**: nets that
+only meet their own family learn to beat each other's habits, and every promotion passed a
+noisy filter. `small-v2` gen 16 is "+2700" on it, which says nothing about human ratings.
 
 ### Anchor (occasional, measurement only)
 
-Elo against gen 0 is a private scale ("+1500 over random"). To say "about 1800", play 200 games
-against Stockfish with `UCI_LimitStrength=true`, `UCI_Elo=1800` (fixed movetime), at fixed
-ChessZero settings (800 nodes). Stockfish's `UCI_Elo` is calibrated to a computer-chess
-rating list, not to FIDE or Lichess ratings, so report it as "≈ X on Stockfish's UCI_Elo
-scale". **These games are never used for training** (pure zero).
+To say "about 1700" we need opponents with known ratings. `eval.anchor` plays the net
+(800 nodes per move, the app's default; no noise, best move) against Stockfish with
+`UCI_LimitStrength=true` at a fixed movetime, in rounds of 100 games (colour-swapped pairs
+from random 8-ply openings). Each round is played at the `UCI_Elo` level nearest the current
+estimate (a 50% score carries the most information), and all rounds are fitted together with
+every level as a fixed anchor. Stockfish 16+ fits `UCI_Elo` (1320–3190) to the **CCRL Blitz**
+engine rating list, not to FIDE, Lichess or Chess.com, so report "≈ X on Stockfish's UCI_Elo
+scale at 800 nodes". `chesszero anchor` rates any checkpoint; `chesszero loop` anchors the
+best net every `ladder.anchor.every_n_generations` and at the end. Results go to
+`anchor/results.json` (games in `anchor/gen_*.jsonl`), and the app's engine picker shows this
+number. **These games are never used for training** (pure zero). Stockfish (GPL) is
+downloaded to the gitignored `tools/` and only ever run as a separate process.
 
 ## 13. File formats
 
@@ -594,18 +629,25 @@ runs/<run>/
   selfplay/gen_*/        chunks + PGNs
   checkpoints/gen_*/
   gating/gen_*.pgn
-  ladder/games.pgn, ratings.csv, progress.json
+  ladder/games.pgn, pairs.json
+  anchor/results.json, gen_*.jsonl
+  progress.json          self-play + anchored Elo (§13.4)
   tb/                    TensorBoard logs
   PAUSE                  create this file to stop cleanly at the next safe point
 ```
 
-### 13.4 `progress.json` (ladder → app)
+### 13.4 `progress.json` (ratings → app)
 
 ```json
-{"anchor": "gen_00000 = 0", "updated": "2026-12-03T12:00:00Z",
- "reference": {"engine": "Stockfish UCI_Elo 1800", "score": 0.46, "games": 200, "generation": 120},
- "entries": [{"generation": 0, "elo": 0.0, "ci95": 0.0, "games_seen": 0, "sample_game_pgn": "..."}]}
+{"version": 2, "updated": "2026-12-04T12:00:00Z", "anchor": "gen_00000 = 0",
+ "entries": [{"generation": 0, "elo": 0.0, "ci95": 0.0, "games_seen": 0}],
+ "anchored_scale": "Stockfish UCI_Elo (CCRL Blitz)",
+ "anchored": [{"generation": 16, "elo": 1650.0, "ci95": 70.0, "games": 200, "nodes": 800,
+               "movetime_ms": 100, "levels": [{"elo": 1650, "wins": 40, "draws": 20, "losses": 40}]}]}
 ```
+
+`entries` is the self-play Elo (relative, inflated); `anchored` the Stockfish-scale Elo of the
+generations that were anchored. The app's engine picker shows only `anchored`.
 
 ### 13.5 Release artefacts (Hugging Face model repo)
 
@@ -618,7 +660,11 @@ progress.json
 
 ONNX contract: input `planes` float32 [batch, 22, 8, 8] (dynamic batch); outputs `policy`
 [batch, 1858], `wdl` [batch, 3], optional `moves_left` [batch]. Every export is verified
-against PyTorch on 100 positions (max abs diff < 1e-3 in fp32).
+against PyTorch on 100 positions (max abs diff < 1e-3 in fp32, < 0.1 in fp16; measured on
+`small-v2` gen 16: 9e-6 and 6e-3). Exported with the dynamo exporter at opset 18; the
+exporter's `Reshape(allowzero=1)` nodes are rewritten to `allowzero=0` when their target
+shape is a constant without zeros (identical semantics), because DirectML rejects
+`allowzero=1`. The fp16 model casts inside the graph, so inputs and outputs stay float32.
 
 ## 14. Desktop app
 
@@ -636,29 +682,45 @@ flowchart LR
         slotA["engine thread A"]
         slotB["engine thread B<br/>(engine-vs-engine)"]
     end
-    eng["cz-engine + cz-infer (ort)<br/>CUDA → DirectML → CPU fallback"]
+    eng["cz-engine + cz-infer (ort)<br/>DirectML → CPU fallback"]
     Frontend <--> cmds
     cmds --> slotA --> eng
     cmds --> slotB --> eng
 ```
 
-- **Threads:** each engine slot runs on its own `std::thread`. The UI talks to it through a
-  channel; a shared `AtomicBool` stops searches. Info events are throttled to 5/s.
-- **Devices:** try the CUDA execution provider (loaded dynamically, so the installer doesn't
-  bundle about 1 GB of CUDA libraries), then DirectML on Windows, then CPU. The UI shows which
-  one is active. On CPU, a small net still searches a few thousand nodes/s (estimate), which is
-  plenty to play against.
+- **Threads:** each engine slot runs on its own `std::thread` and takes jobs from a
+  channel; a shared `AtomicBool` stops searches, and job ids make sure a stop meant for an
+  old search never ends a newer one (`app/src-tauri/src/slot.rs`). Matches run on a
+  blocking worker with their own two engines. Info events are throttled to 5/s.
+- **One tree, batched:** the app has one position, so `Engine::analyse` gathers up to
+  `batch_size` leaves from the same tree per network call, kept apart by virtual loss; a
+  collision (a leaf already in the batch) ends the batch early. Batch 32 on a GPU, 16 on
+  the CPU (`cz_engine::default_batch_size`). The tree is reused when the next request
+  continues the same game.
+- **Devices:** DirectML on Windows (any DX12 GPU, Blackwell included; `DirectML.dll` ships
+  with the app), else CPU; the CUDA provider is an opt-in cargo feature (`cuda`, needs the
+  CUDA 13 + cuDNN 9 DLLs, not measured). GPU sessions are compiled for a **fixed batch**
+  (ONNX Runtime's free-dimension override) and smaller calls are padded: with a dynamic
+  batch DirectML ran 1.6-6× slower (FEASIBILITY §10). The UI shows the device in use. Measured with `small`
+  (FEASIBILITY §10): about 8,700 nodes/s on DirectML, 130-170 nodes/s on the CPU (a 10-layer
+  transformer costs ~1 GFLOP per position, so the earlier "few thousand on CPU" estimate was
+  wrong; 800 nodes still takes ~6 s per move on the CPU).
 - **Eval display (always from White's view):** if Black is to move, swap W and L first.
   - W/D/L %: shown directly.
   - Eval bar height = White's expected score `E = W + D/2` (no centipawns needed).
   - Centipawns: `cp = ln((1+Q)/(1−Q)) / 0.00368208`, with `Q = W − L`, clamped to ±20.00
     (`cz_engine::eval`). +1.00 ≈ 59% expected score, +3.00 ≈ 75%. This is a display
     convention, not Stockfish-comparable.
-  - Eval graph: cp per ply, clipped to ±10.00 for readability.
-- **"Depth" in MCTS:** reported as the average depth of the principal variation's leaf,
-  with `seldepth` = the deepest node reached (Leela convention).
-- **Policy overlay:** arrows (or a square heatmap) for the raw network's top moves, next to
-  the moves the search chose. This shows *intuition vs calculation*.
+  - Eval graph: winning chances `Q = W − L` per ply (the inverse of the cp formula, as on
+    Lichess). A linear ±10.00 cp axis drew typical games as a flat line.
+- **"Depth" in MCTS:** reported as the average depth of the evaluated leaves, with
+  `seldepth` = the deepest leaf (Leela convention).
+- **Policy overlay:** red arrows for the raw network's top 3 moves next to the blue arrow
+  of the search's best move, plus the policy's top 5 in the thinking panel. This shows
+  *intuition vs calculation*.
+- **Rules:** chess.js (BSD-2) gives the UI legal targets, SAN and PGN; Rust is the authority
+  for engine moves, and every engine move is replayed through chess.js, so a disagreement
+  between the two rule engines shows up as an error instead of a silent desync.
 - **Packaging:** `tauri-action` in GitHub Actions builds Windows (.msi/.exe), macOS (.dmg) and
   Linux (.AppImage/.deb) installers. Models are downloaded from Hugging Face on first run
   (optional) or placed in the models folder.
@@ -678,11 +740,12 @@ TensorBoard scalars (`runs/<run>/tb`), grouped by prefix:
 | `system/` | gpu_util, gpu_mem, gpu_temp, cpu_util, disk_free_gb *(not logged yet; `scripts/bench_selfplay.py` measures them)* | GPU > 80% during self-play |
 
 **Elo table and graph at any time:** `python scripts/elo_progress.py --config configs/small.yaml`
-prints every generation's chained Elo (±2 SE, W-D-L, promoted/rejected) and writes
-`runs/<run>/elo.csv` and `elo.svg`. Chained gating Elo has no real-world scale and is
-inflated: on `tiny-v1` the chain said gen 10 = +1404 while gen 10 vs gen 0 directly measured
-+727 (98.5%, near the ceiling of what one match can measure). The ladder and the Stockfish
-anchor (Phase 4) give honest, anchored ratings.
+rebuilds `progress.json` and prints every generation's self-play Elo (±2 SE, W-D-L,
+promoted/rejected) next to its anchored Elo, and writes `runs/<run>/elo.csv` and `elo.svg`.
+The self-play scale has no real-world meaning and is inflated: on `tiny-v1` the chain said
+gen 10 = +1404 while gen 10 vs gen 0 directly measured +727, and `small-v2` gen 16 reads
++2700 although it loses to 2000-rated Chess.com bots. Only the anchored column (§12) is
+comparable with other engines. TensorBoard: `elo/best` (self-play), `elo/anchored`.
 
 ## 16. Licences
 
@@ -694,7 +757,6 @@ anchor (Phase 4) give honest, anchored ratings.
 | Svelte, cm-chessboard | MIT | bundled in the app |
 | chess.js | BSD-2-Clause | bundled in the app |
 | ONNX Runtime | MIT | loaded by `ort` |
-| Ordo | GPL-3.0 | **external program only** |
 | Stockfish | GPL-3.0 | **external program only** (anchor matches) |
 | Leela Chess Zero, shakmaty, python-chess, chessground | GPL-3.0 | **not used**: read docs and papers, copy no code |
 

@@ -1,0 +1,168 @@
+/* Design tokens: see ../DESIGN.md. Every value is declared once here. */
+:root {
+  color-scheme: light dark;
+
+  --bg: #f6f5f2;
+  --surface: #ffffff;
+  --border: #d9d6cf;
+  --text: #1f1f1f;
+  --text-muted: #5c5a55;
+  --accent: #2f5fb3;
+  --accent-text: #ffffff;
+  --danger: #a8322d;
+  --square-light: #ecdcb8;
+  --square-dark: #b38b62;
+  --eval-white: #f2f2f2;
+  --eval-black: #2a2a2a;
+  --arrow-search: #2f5fb3;
+  --arrow-policy: #c0392b;
+  /* chart series line (validated with the dataviz palette script in both themes) */
+  --series: #2f5fb3;
+  --grid: #e6e3dc;
+
+  --font-ui: system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --text-sm: 0.8125rem;
+  --text-md: 0.9375rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.5rem;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --radius: 6px;
+  --target: 32px;
+  --focus-ring: 2px solid var(--accent);
+  --board-size: min(72vh, 640px);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c1e;
+    --surface: #262628;
+    --border: #3a3a3d;
+    --text: #ececec;
+    --text-muted: #a3a3a8;
+    --accent: #8fb4ff;
+    --accent-text: #10213f;
+    --danger: #ff8a80;
+    --series: #6f9cf0;
+    --grid: #333336;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: var(--text-md) / 1.45 var(--font-ui);
+}
+
+h1,
+h2,
+h3 {
+  font-size: var(--text-lg);
+  margin: 0 0 var(--space-2);
+}
+
+:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  border-radius: var(--radius);
+}
+
+button,
+select,
+input {
+  min-height: var(--target);
+}
+
+/* turtleneck: native controls keep the platform look; only the primary action is tinted */
+button.primary {
+  background: var(--accent);
+  color: var(--accent-text);
+  border: 1px solid var(--accent);
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-3);
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.error {
+  color: var(--danger);
+}
+
+.row {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+table {
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+th,
+td {
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+
+/* Board pages: eval bar | board | side panel; the panel drops below on narrow windows. */
+.board-page {
+  display: grid;
+  grid-template-columns: auto var(--board-size) minmax(320px, 1fr);
+  gap: var(--space-4);
+  padding: var(--space-4);
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .board-page {
+    grid-template-columns: auto var(--board-size);
+  }
+  .board-page > .side {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

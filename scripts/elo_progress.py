@@ -5,16 +5,16 @@ Usage::
     python scripts/elo_progress.py --config configs/small.yaml
     python scripts/elo_progress.py --run runs/tiny-v1
 
-Reads every checkpoint's ``meta.json`` and chains the gating results into an Elo per
-generation relative to generation 0 (random play = 0); see ``eval.elo.chained_elo``.
-Writes ``<run>/elo.csv`` and ``<run>/elo.svg`` (open the SVG in a browser or VS Code).
+Rebuilds ``<run>/progress.json`` (``eval.progress``) and prints two scales per generation:
 
-The same numbers are logged live to TensorBoard (``elo/best``, ``elo/candidate``):
-``tensorboard --logdir runs/<name>/tb``.
+- **self-play Elo**: every gating and ladder game, fitted by maximum likelihood with the
+  run's first net at 0. It shows progress but is a private, inflated scale (nets that
+  only meet their own family overrate each other): "+2700" does not mean 2700.
+- **anchored Elo**: from games against Stockfish at known ``UCI_Elo`` levels
+  (``chesszero anchor``), the number to compare with other engines.
 
-Chained gating Elo is inflated (each net only meets its predecessor) and has no real-world
-scale: "+1500" does not mean FIDE 1500. The Phase 4 ladder (Ordo, many opponents) and the
-Stockfish anchor turn it into honest, anchored numbers.
+Writes ``<run>/elo.csv`` and ``<run>/elo.svg`` (self-play curve; open the SVG in a browser
+or VS Code). TensorBoard has the same numbers live (``elo/best``, ``elo/anchored``).
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from chesszero.eval.elo import chained_elo
+from chesszero.eval.progress import write_progress
 from chesszero.train.checkpoint import load_metas
 
 
@@ -60,7 +60,7 @@ def svg_chart(points: list[tuple[int, float, float, bool]], title: str) -> str:
     out.append(f'<text x="{w / 2}" y="{h - 12}" text-anchor="middle">generation</text>')
     out.append(
         f'<text x="16" y="{h / 2}" text-anchor="middle" transform="rotate(-90 16 {h / 2})">'
-        "Elo vs gen 0 (chained gating)</text>"
+        "self-play Elo vs first net</text>"
     )
     best = [p for p in points if p[3]]
     if len(best) > 1:
@@ -98,35 +98,51 @@ def main() -> int:
         run_dir = run_dir_for(load_config(args.config))
 
     metas = load_metas(run_dir)
-    ratings = chained_elo(metas)
+    payload = write_progress(run_dir)
+    ratings = {e["generation"]: (e["elo"], e["ci95"] / 1.96) for e in payload["entries"]}
+    anchored = {a["generation"]: a for a in payload["anchored"]}
     if len(ratings) < 2:
         print(f"{run_dir}: no gated generations yet")
         return 0
 
     rows = []
-    print(f"{'gen':>4} {'elo':>7} {'+/-2SE':>6} {'vs':>4} {'W-D-L':>11} {'score':>6}  status")
+    print(
+        f"{'gen':>4} {'self-play':>9} {'+/-2SE':>6} {'vs':>4} {'W-D-L':>11} {'score':>6}  "
+        f"{'status':<8} anchored"
+    )
+    first = min(ratings)
     for gen in sorted(ratings):
         elo, err = ratings[gen]
         g = metas[gen].get("gating") or {}
-        promoted = gen == 0 or bool(g.get("promoted"))
+        promoted = gen == first or bool(g.get("promoted"))
         wdl = f"{g['w']}-{g['d']}-{g['l']}" if "w" in g else ""
         score = f"{g['score']:.3f}" if "score" in g else ""
-        status = "start" if gen == 0 else ("promoted" if promoted else "rejected")
+        status = "start" if gen == first else ("promoted" if promoted else "rejected")
+        a = anchored.get(gen)
+        anch = f"{a['elo']:.0f} +/- {a['ci95']:.0f} ({a['nodes']} nodes)" if a else ""
         print(
-            f"{gen:>4} {elo:>+7.0f} {2 * err:>6.0f} {str(g.get('opponent', '')):>4} "
-            f"{wdl:>11} {score:>6}  {status}"
+            f"{gen:>4} {elo:>+9.0f} {2 * err:>6.0f} {str(g.get('opponent', '')):>4} "
+            f"{wdl:>11} {score:>6}  {status:<8} {anch}"
         )
         rows.append((gen, elo, err, promoted))
 
     best = max((r for r in rows if r[3]), key=lambda r: r[0])
-    print(f"\nbest net: gen {best[0]}, {best[1]:+.0f} +/- {2 * best[2]:.0f} Elo vs gen 0")
+    print(f"\nbest net: gen {best[0]}, self-play Elo {best[1]:+.0f} +/- {2 * best[2]:.0f}")
+    if anchored:
+        last = anchored[max(anchored)]
+        print(
+            f"anchored: gen {last['generation']} {last['elo']:.0f} +/- {last['ci95']:.0f} on "
+            f"{payload['anchored_scale']} at {last['nodes']} nodes/move"
+        )
+    else:
+        print("anchored: none yet (chesszero anchor --config ... rates the best net)")
     (run_dir / "elo.csv").write_text(
         "generation,elo,stderr,promoted\n"
         + "".join(f"{g},{e:.1f},{s:.1f},{int(p)}\n" for g, e, s, p in rows),
         encoding="utf-8",
     )
     (run_dir / "elo.svg").write_text(
-        svg_chart(rows, f"{run_dir.name}: Elo vs generation 0"), encoding="utf-8"
+        svg_chart(rows, f"{run_dir.name}: self-play Elo by generation"), encoding="utf-8"
     )
     print(f"wrote {run_dir / 'elo.csv'} and {run_dir / 'elo.svg'}")
     return 0

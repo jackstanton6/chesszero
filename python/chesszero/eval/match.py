@@ -89,73 +89,28 @@ def _game_points_for_a(g: dict[str, Any]) -> int:
     return 2 if (r == "1-0") == a_white else 0
 
 
-def _play_round(
-    net_a: InferenceNet,
-    net_b: InferenceNet,
-    games: int,
-    sims: int,
-    seed: int,
-    index_offset: int,
-    *,
-    opening_plies: int,
-    max_plies: int,
-    in_flight: int,
-    target_batch: int,
-    search: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """``games`` (a multiple of 4) games on fresh managers; returns the finished games
-    with ``game_index`` made unique (``index_offset`` + per-manager offset, parity kept:
-    A is white in even games)."""
-    per_manager = games // PIPELINE_DEPTH
-    match_search = {
-        **(search or {}),
-        "dirichlet_epsilon": 0.0,
-        "forced_playout_k": 0.0,
-        "policy_target_pruning": False,
-    }
-    managers = [
-        _core.SelfPlayManager(
-            (seed + 7919 * j) % 2**63,
-            concurrent_games=min(in_flight, per_manager),
-            sims_full=sims,
-            sims_fast=sims,
-            p_full=0.0,  # matches don't train: skip building unused TrainingSamples
-            temperature_plies=0,
-            random_opening_plies=opening_plies,
-            random_opening_min_plies=opening_plies,
-            paired_openings=True,
-            max_games=per_manager,
-            target_batch=target_batch,
-            max_plies=max_plies,
-            resign_enabled=False,
-            tree_reuse=False,  # the subtree after a move was built by the other net
-            **match_search,
-        )
-        for j in range(PIPELINE_DEPTH)
-    ]
-    index_of = {id(m): j for j, m in enumerate(managers)}
-
-    def submit(slot: int, mgr: Any, pieces: np.ndarray, meta: np.ndarray) -> _SplitPending:
-        # Model A plays white in each manager's even games.
-        a_owns = np.array([white == (g % 2 == 0) for g, white in mgr.batch_roots()])
-        pa = net_a.submit(pieces[a_owns], meta[a_owns], slot) if a_owns.any() else None
-        pb = net_b.submit(pieces[~a_owns], meta[~a_owns], slot) if (~a_owns).any() else None
-        return _SplitPending(len(pieces), a_owns, pa, pb)
-
-    finished: list[dict[str, Any]] = []
-
-    def collect(mgr: Any) -> bool:
-        for g in mgr.drain_finished():
-            g["game_index"] += index_offset + index_of[id(mgr)] * per_manager
-            finished.append(g)
-        return True
-
-    pipelined(managers, submit, collect)
-    for mgr in managers:  # the last games end inside the final prepare_batch
-        collect(mgr)
-    if len(finished) != games:
-        raise RuntimeError(f"match round finished {len(finished)} of {games} games")
-    return finished
+def _tally(games: list[dict[str, Any]], pgn_path: Path | None) -> MatchResult:
+    """Wins/draws/losses, colour split and pentanomial pair counts for A over ``games``."""
+    result = MatchResult(0, 0, 0, pgn_path)
+    penta = [0, 0, 0, 0, 0]
+    pair_pts: dict[int, int] = {}
+    for g in games:
+        pts = _game_points_for_a(g)
+        r = g["result_str"]
+        if pts == 2:
+            result.wins += 1
+        elif pts == 1:
+            result.draws += 1
+        else:
+            result.losses += 1
+        result.white_wins += r == "1-0"
+        result.black_wins += r == "0-1"
+        pair_id = g["game_index"] // 2
+        pair_pts[pair_id] = pair_pts.get(pair_id, 0) + pts
+    for total_half_pts in pair_pts.values():
+        penta[total_half_pts] += 1
+    result.pentanomial = (penta[0], penta[1], penta[2], penta[3], penta[4])
+    return result
 
 
 def play_match(
@@ -180,19 +135,37 @@ def play_match(
     decide: Callable[[int, int, int], bool | None] | None = None,
     decide_result: Callable[[MatchResult], bool | None] | None = None,
     nets: tuple[InferenceNet, InferenceNet] | None = None,
+    resign_threshold: float | None = None,
 ) -> MatchResult:
     """Play up to ``games`` games between two models (rounded up to a multiple of 4:
     pairs of colour-swapped games, split over the pipelined managers). Result is A's view.
 
+    **Rounds without barriers.** With ``round_games`` set, the match can stop after every
+    ``round_games`` games (``decide`` / ``decide_result`` see the result so far and return
+    True/False to stop, None to go on). Games are numbered in the order they start, and a
+    round counts once *all* games numbered below its end have finished: choosing games by
+    number, never by finishing time, keeps the sample unbiased (stopping at "the first 100
+    games to finish" would over-count short, decisive games). Meanwhile finished games'
+    slots start the next round's games, so the GPU stays busy through a round's long tail
+    instead of idling while its last few games end. Games still running when the match
+    stops are discarded.
+
+    ``resign_threshold``: adjudicate a game as lost when the side to move's own search
+    values it below this (W - L) on two consecutive moves; None plays every game out.
+
     Pass pre-built ``nets=(net_a, net_b)`` to reuse compiled inference copies across
     multiple matches (weights are updated in place with ``load_weights``).
     """
+    if games <= 0:
+        raise ValueError(f"games must be positive, got {games}")
     step = 2 * PIPELINE_DEPTH
     games = -(-games // step) * step
     round_size = games if round_games <= 0 else -(-min(round_games, games) // step) * step
     in_flight = -(-concurrency // PIPELINE_DEPTH)
+    per_manager = games // PIPELINE_DEPTH
+    per_round = round_size // PIPELINE_DEPTH
     target_batch = in_flight
-    max_batch = target_batch + min(in_flight, round_size // PIPELINE_DEPTH)
+    max_batch = target_batch + min(in_flight, per_round)
     if nets is not None:
         net_a, net_b = nets
         net_a.load_weights(model_a)
@@ -201,56 +174,98 @@ def play_match(
         net_a = InferenceNet(model_a, device, dtype, max_batch=max_batch, compile=compile, fp8=fp8)
         net_b = InferenceNet(model_b, device, dtype, max_batch=max_batch, compile=compile, fp8=fp8)
 
-    result = MatchResult(0, 0, 0, pgn_path)
-    penta = [0, 0, 0, 0, 0]
-    finished: list[dict[str, Any]] = []
-    played = 0
-    while played < games:
-        size = min(round_size, games - played)
-        round_games_list = _play_round(
-            net_a,
-            net_b,
-            size,
-            sims,
-            (seed + 104_729 * result.rounds) % 2**63,
-            played,
-            opening_plies=opening_plies,
-            max_plies=max_plies,
-            in_flight=in_flight,
+    match_search = {
+        **(search or {}),
+        "dirichlet_epsilon": 0.0,
+        "forced_playout_k": 0.0,
+        "policy_target_pruning": False,
+    }
+    managers = [
+        _core.SelfPlayManager(
+            (seed + 7919 * j) % 2**63,
+            # One round's games in flight: the first round starts at once, later rounds
+            # take over slots as games finish.
+            concurrent_games=min(in_flight, per_round),
+            sims_full=sims,
+            sims_fast=sims,
+            p_full=0.0,  # matches don't train: skip building unused TrainingSamples
+            temperature_plies=0,
+            random_opening_plies=opening_plies,
+            random_opening_min_plies=opening_plies,
+            paired_openings=True,
+            max_games=per_manager,
             target_batch=target_batch,
-            search=search,
+            max_plies=max_plies,
+            resign_enabled=resign_threshold is not None,
+            resign_threshold=-1.0 if resign_threshold is None else resign_threshold,
+            resign_disabled_fraction=0.0,
+            tree_reuse=False,  # the subtree after a move was built by the other net
+            **match_search,
         )
-        played += size
-        result.rounds += 1
-        pair_pts: dict[int, int] = {}
-        for g in round_games_list:
-            pts = _game_points_for_a(g)
-            r = g["result_str"]
-            if pts == 2:
-                result.wins += 1
-            elif pts == 1:
-                result.draws += 1
-            else:
-                result.losses += 1
-            result.white_wins += r == "1-0"
-            result.black_wins += r == "0-1"
-            pair_id = g["game_index"] // 2
-            pair_pts[pair_id] = pair_pts.get(pair_id, 0) + pts
-        for total_half_pts in pair_pts.values():
-            penta[total_half_pts] += 1
-        result.pentanomial = (penta[0], penta[1], penta[2], penta[3], penta[4])
-        finished.extend(round_games_list)
-        if played < games:
+        for j in range(PIPELINE_DEPTH)
+    ]
+    index_of = {id(m): j for j, m in enumerate(managers)}
+
+    def submit(slot: int, mgr: Any, pieces: np.ndarray, meta: np.ndarray) -> _SplitPending:
+        # Model A plays white in each manager's even games.
+        a_owns = np.array([white == (g % 2 == 0) for g, white in mgr.batch_roots()])
+        pa = net_a.submit(pieces[a_owns], meta[a_owns], slot) if a_owns.any() else None
+        pb = net_b.submit(pieces[~a_owns], meta[~a_owns], slot) if (~a_owns).any() else None
+        return _SplitPending(len(pieces), a_owns, pa, pb)
+
+    # finished[j][local index] = game; local indices count from 0 in each manager.
+    finished: list[dict[int, dict[str, Any]]] = [{} for _ in managers]
+    ends = [min(per_manager, (r + 1) * per_round) for r in range(-(-per_manager // per_round))]
+    progress = {"rounds": 0, "verdict": None}
+
+    def counted(end: int) -> list[dict[str, Any]]:
+        """Games numbered below ``end`` in every manager (global game_index set)."""
+        out = []
+        for j, done in enumerate(finished):
+            for local in range(end):
+                g = dict(done[local])
+                g["game_index"] = j * per_manager + local  # A is white in even games
+                out.append(g)
+        return out
+
+    def collect(mgr: Any) -> bool:
+        done = finished[index_of[id(mgr)]]
+        for g in mgr.drain_finished():
+            done[g["game_index"]] = g
+        if progress["verdict"] is not None:
+            return False  # decided: the counted prefix is frozen
+        while progress["rounds"] < len(ends):
+            end = ends[progress["rounds"]]
+            if any(len(d) < end or any(i not in d for i in range(end)) for d in finished):
+                return True
+            progress["rounds"] += 1
+            if progress["rounds"] == len(ends):
+                return True
+            res = _tally(counted(end), pgn_path)
             verdict = None
             if decide_result is not None:
-                verdict = decide_result(result)
+                verdict = decide_result(res)
             elif decide is not None:
-                verdict = decide(result.wins, result.draws, result.losses)
+                verdict = decide(res.wins, res.draws, res.losses)
             if verdict is not None:
-                result.decided_early = verdict
-                break
+                progress["verdict"] = verdict
+                return False
+        return True
 
-    finished.sort(key=lambda g: g["game_index"])
+    pipelined(managers, submit, collect)
+    if progress["verdict"] is None:
+        for mgr in managers:  # the last games end inside the final prepare_batch
+            collect(mgr)  # may still reach an early verdict; collect then freezes it
+    if progress["verdict"] is None and any(len(d) != per_manager for d in finished):
+        got = sum(len(d) for d in finished)
+        raise RuntimeError(f"match finished {got} of {games} games")
+    end = ends[progress["rounds"] - 1]
+    played = counted(end)
+    result = _tally(played, pgn_path)
+    result.rounds = progress["rounds"]
+    if progress["verdict"] is not None:
+        result.decided_early = bool(progress["verdict"])
+
     if pgn_path is not None:
         pgn_path = Path(pgn_path)
         pgn_path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,7 +279,7 @@ def play_match(
                 black=name_b if g["game_index"] % 2 == 0 else name_a,
                 event="chesszero match",
             )
-            for g in finished
+            for g in sorted(played, key=lambda g: g["game_index"])
         )
         tmp = pgn_path.with_name(pgn_path.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")

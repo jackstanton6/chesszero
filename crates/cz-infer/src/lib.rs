@@ -12,9 +12,6 @@
 //! * `OrtBackend` (feature `ort`): the real thing.
 //! * [`NetEvaluator`]: adapts any backend to `cz_mcts::Evaluator<Position>`.
 
-// TODO(phase5): remove once the stubs below are implemented.
-#![allow(unused_variables)]
-
 mod backend;
 mod evaluator;
 #[cfg(feature = "ort")]
@@ -23,4 +20,4 @@ mod ort_backend;
 pub use backend::{Device, DummyBackend, InferError, NetBackend, NetOutput};
 pub use evaluator::NetEvaluator;
 #[cfg(feature = "ort")]
-pub use ort_backend::OrtBackend;
+pub use ort_backend::{OrtBackend, gpu_devices};

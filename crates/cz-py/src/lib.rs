@@ -239,18 +239,26 @@ struct PyPositionSearch {
     sims_done: Vec<u32>,
     sims: u32,
     policy_softmax_temp: f32,
+    /// Leaves one search may add to each batch (kept apart by virtual loss).
+    leaves_per_search: usize,
     batch: Vec<(usize, LeafRequest<Position>)>,
 }
 
 #[pymethods]
 impl PyPositionSearch {
-    /// `PositionSearch(fens, sims, policy_softmax_temp=1.0, **search_settings)`.
+    /// `PositionSearch(fens, sims, policy_softmax_temp=1.0, leaves_per_search=1,
+    /// moves=None, **search_settings)`. `moves[i]` (UCI) is played from `fens[i]` first, so
+    /// the search knows the game's history (threefold repetition) instead of a bare FEN.
     #[new]
-    #[pyo3(signature = (fens, sims, policy_softmax_temp=1.0, **settings))]
+    #[pyo3(signature = (
+        fens, sims, policy_softmax_temp=1.0, leaves_per_search=1, moves=None, **settings
+    ))]
     fn new(
         fens: Vec<String>,
         sims: u32,
         policy_softmax_temp: f32,
+        leaves_per_search: usize,
+        moves: Option<Vec<Vec<String>>>,
         settings: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let mut search = SearchConfig::default();
@@ -264,12 +272,24 @@ impl PyPositionSearch {
                 }
             }
         }
+        if sims == 0 {
+            return Err(PyValueError::new_err("sims must be at least 1"));
+        }
+        if let Some(m) = &moves
+            && m.len() != fens.len()
+        {
+            return Err(PyValueError::new_err(format!(
+                "moves has {} entries for {} fens",
+                m.len(),
+                fens.len()
+            )));
+        }
         let searches = fens
             .iter()
-            .map(|f| {
-                Position::from_fen(f)
-                    .map(|p| Search::new(p, search.clone()))
-                    .map_err(|e| PyValueError::new_err(e.to_string()))
+            .enumerate()
+            .map(|(i, f)| {
+                let history = moves.as_ref().map_or(&[][..], |m| &m[i][..]);
+                position_after(f, history).map(|p| Search::new(p, search.clone()))
             })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(Self {
@@ -277,12 +297,15 @@ impl PyPositionSearch {
             searches,
             sims,
             policy_softmax_temp,
+            leaves_per_search: leaves_per_search.max(1),
             batch: Vec::new(),
         })
     }
 
-    /// Compact batch `(pieces (n, 12) uint64, meta (n, 4) uint8)` with one leaf of
-    /// every unfinished search; `n == 0` when all searches are done.
+    /// Compact batch `(pieces (n, 12) uint64, meta (n, 4) uint8)` with up to
+    /// `leaves_per_search` leaves of every unfinished search; `n == 0` when all searches
+    /// are done. More leaves per batch mean fewer network calls per search (each one is a
+    /// GPU round trip), at the cost of choosing later leaves under virtual loss.
     fn prepare_batch<'py>(&mut self, py: Python<'py>) -> PyResult<CompactBatch<'py>> {
         if !self.batch.is_empty() {
             return Err(PyValueError::new_err(
@@ -291,12 +314,24 @@ impl PyPositionSearch {
         }
         let mut encoded = Vec::new();
         for (i, search) in self.searches.iter_mut().enumerate() {
-            while self.sims_done[i] < self.sims {
+            let first = self.batch.len();
+            loop {
+                let gathered = self.batch.len() - first;
+                if gathered >= self.leaves_per_search
+                    || self.sims_done[i] + gathered as u32 >= self.sims
+                {
+                    break;
+                }
                 match search.select_leaf() {
                     Some(leaf) => {
+                        // Collision: this leaf is already in the batch. Evaluating it twice
+                        // would double-count one evaluation; stop gathering for this search.
+                        if self.batch[first..].iter().any(|(_, l)| l.node == leaf.node) {
+                            search.cancel(&leaf);
+                            break;
+                        }
                         encoded.push(EncodedPosition::from_position(&leaf.position));
                         self.batch.push((i, leaf));
-                        break;
                     }
                     None => self.sims_done[i] += 1,
                 }
@@ -411,12 +446,26 @@ fn fen_after(fen: &str, uci: &str) -> PyResult<String> {
     Ok(pos.fen())
 }
 
+/// `fen` with the UCI `moves` played in order, keeping the repetition history.
+fn position_after(fen: &str, moves: &[String]) -> PyResult<Position> {
+    let mut pos = Position::from_fen(fen).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    for uci in moves {
+        let mv = pos
+            .parse_uci(uci)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        pos.play(mv)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    }
+    Ok(pos)
+}
+
 /// `None` if the game goes on, else "checkmate", "stalemate", "insufficient_material",
-/// "fifty_move_rule" or "threefold_repetition" (the last needs history, so never from a
-/// bare FEN).
+/// "fifty_move_rule" or "threefold_repetition". Repetition needs history: pass the game's
+/// `moves` (UCI) from `fen`; a bare FEN never repeats.
 #[pyfunction]
-fn game_outcome(fen: &str) -> PyResult<Option<&'static str>> {
-    let pos = Position::from_fen(fen).map_err(|e| PyValueError::new_err(e.to_string()))?;
+#[pyo3(signature = (fen, moves=None))]
+fn game_outcome(fen: &str, moves: Option<Vec<String>>) -> PyResult<Option<&'static str>> {
+    let pos = position_after(fen, moves.as_deref().unwrap_or(&[]))?;
     Ok(pos.outcome().map(outcome_name))
 }
 

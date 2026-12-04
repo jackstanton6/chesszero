@@ -90,6 +90,56 @@ attention mask it needs), not its parameter count: shrinking it from 11.7 M to 3
 parameters gains only 9%. Whether smolgen earns its 14% (vs. off) in playing strength is an
 open Phase 4.6 experiment; Leela reports it as one of its larger gains per FLOP.
 
+**Choosing the network size (measured 2026-12-04).** Same benchmark, batch 512, Phase 4
+layers (smolgen 128 × 64) on every size, random nets, all 100% GPU-busy:
+
+| Config | Shape | Params | evals/s | vs `small` | Games/h at small-v2's game mix *(est.)* | Games per 10 h |
+|---|---|---|---|---|---|---|
+| `small` | 256 × 10 | 11.1 M | 40.8k | 1.00 | ~14k (measured: 5,000 games in ~1,280 s) | ~140k |
+| `medium` | 384 × 12 | 23.7 M | 18.7k | 0.46 | ~6.4k | ~64k |
+| "large" (not a config) | 512 × 12 | 38.4 M | 12.0k | 0.29 | ~4.1k | ~41k |
+
+Self-play inference is the whole cost: training a generation takes ~50 s for `small` against
+~21 min of self-play. FP8 inference (`selfplay.fp8_inference`, needs `torchao`) gave `small`
+41.7k evals/s (+2%, noise level); the `medium` FP8 graph took over 10 minutes to compile
+without finishing, so it was not measured. A bigger net learns more per game but gets fewer
+games: `large` would see ~41k games overnight, less than `small-v2` has played in total,
+while its value head already overfits on `small`'s data (val value loss 0.88 vs train 0.75
+at gen 16). `medium` is the largest size that still roughly doubles the data overnight, and
+`chesszero bootstrap` starts it from `small-v2`'s 64k games instead of from random.
+
+Slightly bigger `medium` shapes, measured in one session (medium read 17.0k there against 18.7k
+above: about ±9% between sessions, so compare within the table):
+
+| Shape | Params | evals/s | vs 384 × 12 | Peak training memory, batch 1024 (1 / 2 micro-batches) |
+|---|---|---|---|---|
+| 384 × 12 (`medium-v1`, bootstrapped) | 23.7 M | 17.0k | — | 13.2 / 6.8 GiB reserved |
+| 384 × 14 (`medium-v2`, bootstrapped) | 27.4 M | 15.0k | −11% | 15.0 GiB (OOM) / 7.9 GiB |
+| **400 × 14, 10 heads of 40 (`configs/medium.yaml`, `medium400-v1`)** | 29.0 M | 14.4k | −16% | — / 8.1 GiB |
+| 448 × 12 | 30.5 M | 14.0k | −17% | — |
+| 448 × 14 | 35.4 M | 12.3k | −27% | — |
+
+384 × 14 was tried first (depth: the smallest slowdown, and each layer is one more round of
+every square attending to every other square). Bootstrapped the same way on `small-v2`'s
+games, its gen 17 scored +53 =73 −74 (44.8%, −37 ± 39 Elo) against 384 × 12's gen 17 at 200
+sims, with the same final training loss: on 65k games both nets learn what the data holds,
+so the extra capacity buys nothing *on that data*. The final choice (2026-12-05, the user's
+call) is a fresh run from scratch at 400 × 14 (`configs/medium.yaml`, run `medium400-v1`):
+capacity for when the data grows, at 16% fewer games than 384 × 12. 398 was the first
+request, but a width must split evenly over the heads (398 = 2 × 199); 400 with 10 heads of
+40 keeps the head size a multiple of 8 for the fast attention kernels. **Training memory, not inference, is the
+limit on 16 GB:** at batch 1024 the 384 × 12 trainer alone reserves 13.2 GiB, too much next to
+the loop's cached self-play and gating nets, so `train.micro_batches: 2` (gradient
+accumulation, the identical update) is on for `medium`.
+
+**Inference compile mode (2026-12-05).** `max-autotune-no-cudagraphs` (`inference.COMPILE_MODE`)
+lifts 400 × 14 from 13.7k to 15.7–15.9k evals/s at batch 512 (+14–16%, identical logits):
+autotuning picks faster matrix-multiply kernels for the 400/800-wide layers. It costs ~2 min
+of tuning per new batch shape (~6 min before the first gating), cached on disk. CUDA graphs
+gave +2%, dropping the unused heads nothing, and other head counts were slower (5 × 80: 13.2k;
+8 × 50: 10.7k, since 50 is not a multiple of 8). Batches now pad to the next of
+`inference.BUCKETS` instead of a multiple of 256, which cut gating from 130 s to 110 s.
+
 ### Games per day
 
 Assumptions *(est.)*: average game 130 plies once play is sensible (early random-ish games
@@ -221,7 +271,7 @@ it), so treat the new days as "3× faster than planned", not as a promise.
 | CUDA toolkit (only to compile GPU code) | 12.8+ | 12.8 ✓ |
 | PyTorch | ≥ 2.7 built with CUDA ≥ 12.8 (`cu128` or newer wheel index) | install in Phase 0; `check_env.py` checks for sm_120 kernels |
 | bf16 | native on Blackwell | `check_env.py` |
-| ONNX Runtime (Rust `ort` / Python `onnxruntime-gpu`) | a build with CUDA 12.x + cuDNN 9 that includes sm_120 kernels or compatible PTX | **verify in Phase 0/5** with `check_env.py --onnx`; CPU fallback is always available |
+| ONNX Runtime (Rust `ort` / Python `onnxruntime-gpu`) | a build with CUDA 12.x + cuDNN 9 that includes sm_120 kernels or compatible PTX | **2026-12-04:** `ort` 2.0.0-rc.15 (ONNX Runtime 1.31) with **DirectML** runs on the 5070 Ti and matches PyTorch (§10); the CUDA provider was not needed and is untested |
 | TensorRT (optional, via ORT) | 10.8+ | optional |
 | `torch.compile` on Windows | Triton for Windows | optional; skip if troublesome |
 
@@ -244,3 +294,52 @@ the device`. Fix it by installing the right wheel or ORT build, never by downgra
 **If something has to go,** drop features in this order: Gumbel → moves-left head → design B
 → engine-vs-engine mode → DirectML/CUDA in the app (keep CPU) → custom movegen. The core
 (rules → MCTS → loop → ladder → minimal app) is what makes ChessZero.
+
+## 10. Desktop app: engine speed (measured 2026-12-04)
+
+`small-v2` gen 16 (transformer 10 × 256, smolgen, 11.1 M parameters) exported to ONNX
+(`chesszero export`, fp32 and fp16), run from Rust through `ort` 2.0.0-rc.15 / ONNX
+Runtime 1.31. Measured with
+`cargo run --release -p cz-engine --features directml --example bench_analyse -- models/small-v2/gen_00016 <gpu|cpu> 3000`,
+nothing else on the GPU. Search numbers are the mean of the start position and a
+middlegame, 3 s each.
+
+**Export accuracy** (100 random positions vs PyTorch): fp32 max abs diff 9.1e-6, fp16 6.1e-3.
+Rust's encoder + ORT reproduce PyTorch's logits on the reference FENs within 1e-3 (CPU) and
+1e-2 (DirectML) (`phase5_ort_matches_pytorch_reference`).
+
+**Raw network, positions/s**
+
+| Batch | CPU (5900X, fp32) | DirectML, dynamic batch (first try, see note) | DirectML, fixed batch (fp16) |
+|---|---|---|---|
+| 1 | 109 | 100 | 641 |
+| 8 | 184 | 61 | 3,954 |
+| 32 | 154 | 216 | 8,353 |
+| 64 | 156 | 466 | 10,822 |
+| 256 | 156 | 1,648 | 12,957 |
+
+Two lessons: (1) DirectML needs **fixed input shapes**. In a clean A/B on the same fp32
+model (Python `onnxruntime-directml` 1.24), a dynamic batch axis ran 1.6-6× slower than a
+fixed one (batch 1: 75 vs 473/s; 32: 1,916 vs 6,027; 256: 5,641 vs 9,194). The "first
+try" column is worse still because it also used a different graph-optimisation level and
+ran while an export kept the CPU busy. So GPU sessions are compiled for one batch size
+(ONNX Runtime's free-dimension override) and smaller calls are padded. (2) A 10-layer transformer costs about 1 GFLOP per
+position: the CPU tops out near 150 positions/s, not the "few thousand" first estimated
+(ARCHITECTURE §14). For comparison, PyTorch + CUDA does about 41k positions/s at batch 512
+in self-play (§2); DirectML at batch 256 reaches about a third of that, which is plenty for
+one board.
+
+**Search (`Engine::analyse`, one tree, virtual loss), nodes/s**
+
+| Leaves per batch | DirectML | CPU |
+|---|---|---|
+| 1 | 710 | 81 |
+| 8 | 4,160 | 110 |
+| 16 | 6,930 | 133 |
+| **32 (GPU default)** | **8,660** | 148 |
+| 64 | 11,540 | 153 |
+
+Defaults: batch 32 on a GPU (64 is 33% faster, but every extra leaf in a batch is chosen with
+staler statistics) and 16 on the CPU. In the running app: about 8,200 nodes/s on DirectML
+(depth 7/14 after 2.6 s in a middlegame) and 172 nodes/s on the CPU; an 800-node move takes
+about 0.1 s on the GPU and 5-6 s on the CPU. A 2-game match at 64 nodes/move takes 3 s.

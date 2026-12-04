@@ -23,7 +23,7 @@ def encode_fen_compact(fen: str) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np
     """Compact training-chunk form: pieces (12,) uint64 and meta (4,) uint8."""
 
 def fen_after(fen: str, uci: str) -> str: ...
-def game_outcome(fen: str) -> str | None:
+def game_outcome(fen: str, moves: list[str] | None = None) -> str | None:
     """None, or "checkmate" / "stalemate" / "insufficient_material" / "fifty_move_rule"."""
 
 def q_to_centipawns(q: float) -> int: ...
@@ -72,8 +72,13 @@ class PositionSearch:
         fens: list[str],
         sims: int,
         policy_softmax_temp: float = 1.0,
+        leaves_per_search: int = 1,
+        moves: list[list[str]] | None = None,
         **search: float | int | bool,
-    ) -> None: ...
+    ) -> None:
+        """``leaves_per_search``: leaves one search may add to each batch (virtual loss);
+        more means fewer network calls per search. ``moves[i]`` (UCI) is played from
+        ``fens[i]`` first, so the search sees the game's repetition history."""
     def prepare_batch(self) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint8]]:
         """Compact batch (pieces (n, 12), meta (n, 4)); n == 0 when every search is done."""
     def apply_batch(

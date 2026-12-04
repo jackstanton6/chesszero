@@ -1,16 +1,20 @@
-# Medium transformer (~23.7 M params: 18.9 M trunk + 4.8 M smolgen): for pushing past ~2000 if `small` saturates.
+# Medium transformer, 400 x 14 (29.0 M params: 10 heads of 40), trained from scratch.
+# Measured at batch 512: 14.4k evals/s (384 x 12: 17.0k, small: 40.8k, same session) and
+# 8.1 GiB peak training memory with 2 micro-batches. See docs/FEASIBILITY.md, "Choosing the
+# network size".
+#   chesszero loop --config configs/medium.yaml
 run:
-  name: medium-v1
+  name: medium400-v1
 
 model:
   arch: transformer
-  d_model: 384
-  n_layers: 12
-  n_heads: 12
-  ffn_dim: 768
+  d_model: 400
+  n_layers: 14
+  n_heads: 10          # head size 40: a multiple of 8, so the fast attention kernels apply
+  ffn_dim: 800
   rel_pos_bias: true
   smolgen: true
-  smolgen_hidden: 128     # see docs/FEASIBILITY.md, "Phase 4 network"
+  smolgen_hidden: 128
   smolgen_gen_size: 64
   qk_norm: true
   swiglu: true
@@ -28,8 +32,7 @@ search:
   policy_target_pruning: true
 
 selfplay:
-  # Phase 3 measured: medium saturates GPU from batch 256 (concurrent_games = 512).
-  concurrent_games: 512
+  concurrent_games: 1024   # batch 512 per manager: 100% GPU-busy (bench_selfplay)
   sims_full: 400
   sims_fast: 64
   p_full: 0.25
@@ -37,18 +40,30 @@ selfplay:
   temperature_end: 0.25
   temperature_plies: 30
   temperature_q_cutoff: 0.15
-  games_per_generation: 5000
+  random_opening_plies: 4
+  max_plies: 450
+  # ~3000 games is ~35 min of self-play at this size (est. ~5.4k games/h).
+  games_per_generation: 3000
+  # Fast early ramp from random weights: small, cheap generations first (as small-v2).
   early_generations: 5
   early_games_per_generation: 1500
   early_sims_full: 200
   early_sims_fast: 40
+  resign:
+    enabled_from_generation: 10
+    threshold: -0.9
+    disabled_fraction: 0.1
 
 train:
   batch_size: 1024
-  lr: 0.0003
+  # Peak training memory at batch 1024: 384x12 13.2 GiB, 384x14 15.0 GiB (OOM next to the
+  # loop's cached self-play nets on 16 GB); 2 micro-batches: 400x14 8.1 GiB. Same update.
+  micro_batches: 2
+  lr: 0.0003          # bigger transformer: a bit lower than small's 0.0005
   adam_beta2: 0.98
   warmup_steps: 2000
-  ema_decay: 0.996
+  ema_decay: 0.995
+  target_sample_reuse: 4.0
   value_q_mix: 0.25
   value_q_mix_from_generation: 10
   aux_root_wdl_weight: 0.25
@@ -58,8 +73,32 @@ train:
   eval_holdout: true
 
 gating:
+  # Gate strictly for the first 10 generations (plumbing sanity), then "latest" (promote
+  # unless below the 45% regression floor).
   mode: gate
   latest_from_generation: 10
+  threshold: 0.55
+  # Measured (scripts/bench_gating.py, small-v2 gen 16 vs 15): a match's wall time is its
+  # longest game's moves one after another. 200 games at 200 sims: 303 s with the old round
+  # barrier, 244 s with refilled rounds, 151 s with 32 leaves per game per batch. The old
+  # setting (100 games at 400 sims) took 275 s for half the games.
   games: 200
-  sims: 400
+  sims: 200
   round_games: 100
+  max_leaves_per_tree: 32
+
+ladder:
+  every_n_generations: 5
+  games_per_pair: 100
+  sims: 200
+  anchor:
+    enabled: true
+    engine_path: tools/stockfish/stockfish-windows-x86-64-universal.exe
+    # ~200 s per round of 50 for small at 800 nodes (measured with an instant fake engine; a
+    # round is ~60 waves of 800 sequential sims), about the same for 100: 2 rounds of 100.
+    every_n_generations: 5
+    games: 200
+    round_games: 100
+    start_elo: 1320   # from scratch: start at Stockfish's lowest level
+    our_nodes: 800
+    their_movetime_ms: 100

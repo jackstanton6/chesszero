@@ -1,12 +1,28 @@
 [package]
 name = "cz-engine"
-description = "ChessZero engine API for the desktop app: analysis (multi-PV), move choice, checkpoint discovery, eval conversion."
+description = "ChessZero engine API for the desktop app: analysis (multi-PV), move choice, engine matches, checkpoint discovery, eval conversion."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Load ONNX models (ONNX Runtime). `directml`/`cuda` add GPU execution providers.
+ort = ["cz-infer/ort"]
+directml = ["ort", "cz-infer/directml"]
+cuda = ["ort", "cz-infer/cuda"]
+
 [dependencies]
+cozy-chess.workspace = true
 cz-chess.workspace = true
 cz-mcts.workspace = true
 cz-infer.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[[example]]
+name = "bench_analyse"
+required-features = ["ort"]

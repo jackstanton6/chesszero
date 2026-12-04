@@ -18,6 +18,7 @@ python/chesszero/*.so
 # Training runs, data, models (large; never commit)
 /runs/
 /data/
+/models/
 *.npz
 *.pt
 *.safetensors
@@ -41,3 +42,6 @@ Thumbs.db
 
 # Personal learning notes (local only)
 /learning/
+
+# Reference engines for the Elo anchor (GPL binaries, downloaded locally; never commit)
+/tools/

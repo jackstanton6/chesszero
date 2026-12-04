@@ -80,3 +80,5 @@ ladder:
   every_n_generations: 5
   games_per_pair: 100
   sims: 200
+  anchor:   # `chesszero anchor` (manual); set enabled: true to anchor inside `chesszero loop`
+    engine_path: tools/stockfish/stockfish-windows-x86-64-universal.exe

@@ -30,9 +30,11 @@ import torch
 import yaml
 
 from chesszero.config import Config
-from chesszero.eval.elo import chained_elo, elo_diff
+from chesszero.eval.anchor import run_anchor
+from chesszero.eval.elo import elo_diff
 from chesszero.eval.gating import decide_early, effective_gating_cfg, should_promote
 from chesszero.eval.match import MatchResult, play_match
+from chesszero.eval.progress import anchor_results, record_anchor, write_progress
 from chesszero.inference import PIPELINE_DEPTH, InferenceNet
 from chesszero.metrics import MetricLogger, make_logger
 from chesszero.model import build_model
@@ -102,6 +104,8 @@ def search_settings(cfg: Config, *, for_match: bool = False) -> dict[str, Any]:
         s["dirichlet_epsilon"] = 0.0
         s["forced_playout_k"] = 0.0
         s["policy_target_pruning"] = False
+        if cfg.gating.max_leaves_per_tree is not None:
+            s["max_leaves_per_tree"] = cfg.gating.max_leaves_per_tree
     return s
 
 
@@ -214,6 +218,7 @@ def run_gating(
         round_games=gcfg.round_games,
         decide_result=_decide,
         nets=nets,
+        resign_threshold=gcfg.resign_threshold,
     )
     if result.decided_early is not None:
         return result.decided_early, result
@@ -388,16 +393,17 @@ def run_stage(
             )
         logger.scalar("gating/promoted", float(promoted), candidate)
         update_meta(run_dir, candidate, gating=gating)
-        ratings = chained_elo(load_metas(run_dir))
+        ratings = {e["generation"]: e for e in write_progress(run_dir)["entries"]}
         new_best = candidate if promoted else best
         if candidate in ratings:
-            logger.scalar("elo/candidate", ratings[candidate][0], candidate)
+            logger.scalar("elo/candidate", ratings[candidate]["elo"], candidate)
         if new_best in ratings:
-            elo, err = ratings[new_best]
-            logger.scalar("elo/best", elo, candidate)
+            e = ratings[new_best]
+            logger.scalar("elo/best", e["elo"], candidate)
             print(
-                f"[gen {gen}] best net: gen {new_best}, {elo:+.0f} +/- {2 * err:.0f} Elo "
-                "vs gen 0 (chained gating Elo)",
+                f"[gen {gen}] best net: gen {new_best}, self-play Elo {e['elo']:+.0f} "
+                f"+/- {e['ci95']:.0f} vs the run's first net (relative, inflated; the "
+                "Stockfish anchor gives the comparable number)",
                 flush=True,
             )
         regressed = match is not None and not promoted and match.score < cfg.gating.regression_floor
@@ -421,7 +427,84 @@ def run_stage(
         raise ValueError(f"unknown stage {stage!r} in state.json")
 
     write_state(run_dir, state)
+    acfg = cfg.ladder.anchor
+    # Every n gated generations, anchor whichever net is best then (gen 0 is random
+    # weights: never). Keyed on the generation just gated, not the best one, so a
+    # rejected candidate neither skips an anchor nor triggers one on an old net.
+    if (
+        stage == "gate"
+        and acfg.enabled
+        and state["generation"] % max(1, acfg.every_n_generations) == 0
+        and state["best_generation"] > 0
+    ):
+        anchor_generation(cfg, run_dir, state["best_generation"], logger)
     return state, False
+
+
+def anchor_generation(
+    cfg: Config,
+    run_dir: Path,
+    generation: int,
+    logger: MetricLogger | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Rate ``generation`` against Stockfish (``eval.anchor``) unless it already was;
+    record it and rebuild ``progress.json``. A failure (no Stockfish, a crashed engine)
+    is reported and skipped, never fatal: the anchor is measurement only."""
+    acfg = cfg.ladder.anchor
+    done = anchor_results(run_dir)
+    if generation in done and not force:
+        return done[generation]
+    earlier = [r["elo"] for g, r in sorted(done.items()) if g < generation]
+    device = torch.device(cfg.run.device)
+    model = load_checkpoint(run_dir, generation, device=device).model
+    net = InferenceNet(
+        model,
+        device,
+        inference_dtype(cfg, device),
+        # A round has up to round_games searches in flight, each adding up to
+        # leaves_per_search leaves to a batch.
+        max_batch=max(2, acfg.round_games + acfg.round_games % 2) * max(1, acfg.leaves_per_search),
+        slots=1,
+        compile=cfg.selfplay.compile_inference,
+        fp8=cfg.selfplay.fp8_inference,
+    )
+    started = time.perf_counter()
+    try:
+        result = run_anchor(
+            net.evaluate,
+            engine_path=acfg.engine_path,
+            games=acfg.games,
+            round_games=acfg.round_games,
+            nodes=acfg.our_nodes,
+            movetime_ms=acfg.their_movetime_ms,
+            start_elo=earlier[-1] if earlier else acfg.start_elo,
+            search=search_settings(cfg, for_match=True),
+            seed=cfg.run.seed * 7_919 + generation,
+            opening_plies=cfg.gating.opening_plies,
+            max_plies=cfg.selfplay.max_plies,
+            engines=acfg.engines or None,
+            leaves_per_search=acfg.leaves_per_search,
+            max_batch=net.max_batch,
+            games_path=run_dir / "anchor" / f"gen_{generation:05d}.jsonl",
+            log=lambda line: print(f"[gen {generation}] {line}", flush=True),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:  # UciError is a RuntimeError
+        print(f"[gen {generation}] anchor skipped: {exc!r}", flush=True)
+        return None
+    record_anchor(run_dir, generation, result)
+    write_progress(run_dir)
+    if logger is not None:
+        logger.scalar("elo/anchored", result.elo, generation)
+        logger.scalar("time/anchor_seconds", time.perf_counter() - started, generation)
+    print(
+        f"[gen {generation}] anchored Elo {result.elo:.0f} +/- {result.ci95:.0f} "
+        f"(Stockfish UCI_Elo scale, {result.nodes} nodes/move, {result.games} games) "
+        f"[{time.perf_counter() - started:.0f}s]",
+        flush=True,
+    )
+    return result.to_dict()
 
 
 def run_loop(cfg: Config, max_generations: int | None = None) -> dict[str, Any]:
@@ -446,6 +529,10 @@ def run_loop(cfg: Config, max_generations: int | None = None) -> dict[str, Any]:
             if stopped:
                 print(f"PAUSE found in {run_dir}: stopped during self-play")
                 break
+        else:
+            acfg = cfg.ladder.anchor
+            if acfg.enabled:  # the final net is always worth an anchored number
+                anchor_generation(cfg, run_dir, state["best_generation"], logger)
     finally:
         logger.close()
     return state

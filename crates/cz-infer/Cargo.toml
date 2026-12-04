@@ -11,6 +11,10 @@ default = []
 # Enable ONNX Runtime. Off by default so CI and Phase 1-2 builds don't download it.
 # Phase 5: `cargo build -p cz-infer --features ort`
 ort = ["dep:ort"]
+# GPU execution providers on top of `ort` (see src/ort_backend.rs). DirectML is what the
+# Windows app uses; CUDA needs the CUDA 13 + cuDNN 9 DLLs on PATH.
+directml = ["ort", "ort/directml"]
+cuda = ["ort", "ort/cuda"]
 
 [dependencies]
 cz-chess.workspace = true

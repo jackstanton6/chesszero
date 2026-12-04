@@ -270,24 +270,10 @@ def test_ema_and_holdout_val_in_training_loop(tmp_path) -> None:  # noqa: ANN001
     assert "train_config" in ckpt.meta
 
 
-def test_ladder_helpers(tmp_path) -> None:  # noqa: ANN001
-    from chesszero.eval.ladder import select_opponents, write_progress_json
+def test_ladder_helpers() -> None:
+    from chesszero.eval.ladder import select_opponents
 
     assert select_opponents(25, [0, 5, 10, 15, 20], 3) == [0, 15, 20]
-    csv_path = tmp_path / "ratings.csv"
-    csv_path.write_text(
-        "#,PLAYER,RATING,ERROR,POINTS,PLAYED,%\n"
-        "1,gen_00005,120.5,15.0,60,100,60.0\n"
-        "2,gen_00000,0.0,0.0,40,100,40.0\n",
-        encoding="utf-8",
-    )
-    out = tmp_path / "progress.json"
-    payload = write_progress_json(
-        csv_path, out, metas={0: {"games_total": 0}, 5: {"games_total": 5000}}
-    )
-    assert [e["generation"] for e in payload["entries"]] == [0, 5]
-    assert payload["entries"][1]["elo"] == 120.5
-    assert payload["entries"][1]["games_seen"] == 5000
 
 
 def test_smolgen_checkpoint_round_trip(tmp_path) -> None:  # noqa: ANN001

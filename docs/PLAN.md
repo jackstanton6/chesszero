@@ -319,7 +319,7 @@ ladder, and a monitoring dashboard. Include the **transformer-vs-ResNet decision
 | # | Milestone | Teaches |
 |---|---|---|
 | 4.1 | Monitoring: TensorBoard groups from ARCHITECTURE §15; a daily 2-minute health check | reading RL training curves |
-| 4.2 | Ladder: Ordo wrapper, `progress.json`, gauntlet scheduling | rating systems |
+| 4.2 | Ladder: maximum-likelihood Elo fit (`eval.rating`), `progress.json`, gauntlet scheduling | rating systems |
 | 4.3 | **Bake-off: transformer vs ResNet** (decision point) | controlled experiments |
 | 4.4 | The long run, with resign, LR drops, draw-rate watch | patience and discipline |
 | 4.5 | Anchor against Stockfish UCI_Elo | calibrating claims |
@@ -347,13 +347,19 @@ Then compare:
   the stalled net, switch architecture and continue with the same data.
 
 ### Tasks
-- [x] Implement the ResNet (`test_resnet_shapes`), ladder, Ordo wrapper and UCI client.
-- [ ] Wire the Stockfish anchor (`AnchorCfg` and `eval/uci.py` exist; nothing calls them yet).
+- [x] Implement the ResNet (`test_resnet_shapes`), ladder and UCI client.
+- [x] Replace Ordo with our own maximum-likelihood fit (`eval.rating`); `progress.json` v2
+      carries the self-play Elo and the anchored Elo (`test_rating.py`).
+- [x] Wire the Stockfish anchor: `chesszero anchor`, and `chesszero loop` every
+      `ladder.anchor.every_n_generations` (adaptive `UCI_Elo` levels, Stockfish 19 in `tools/`).
+      Tested against a fake UCI engine only so far; first real anchor still to run.
+- [x] `chesszero bootstrap`: start a bigger net from an earlier run's self-play games.
 - [ ] Bake-off and decision (write it up in the JOURNAL with numbers).
 - [ ] Long run: weekly ladder review; LR drop ×0.3 when the ladder flattens; switch gating
       to `latest` if the rejection rule in ARCHITECTURE §12 fires.
-- [ ] Anchor every ~30 generations: 200 games vs Stockfish `UCI_Elo` 1500/1800/2100 at fixed
-      settings.
+- [ ] Anchor `small-v2` gen 16 (200 games, 800 nodes) for a real number on the old net.
+- [ ] Overnight from-scratch run `medium400-v1` (400×14, 29.0 M, `configs/medium.yaml`); the loop
+      anchors every 5 generations.
 - [ ] Back up `checkpoints/` (weights only) weekly to a second disk.
 
 ### Results so far
@@ -361,6 +367,17 @@ Then compare:
 |---|---|---|
 | 2026-12-04 | `small` (Phase 4 net, smolgen 128 × 64, 11.1 M params) self-play throughput, batch 512 | 40.9k evals/s, GPU 100% busy (Phase 3 net: 51–54k); details in FEASIBILITY §2 |
 | 2026-12-04 | Pre-Phase-4 checkpoints (`tiny-v1`, first `small-v1`) | refused (`arch_version` 1); restart under a new `run.name` |
+| 2026-12-04 | `small-v2` after 16 generations (62.5k games, ~7.5 h) | self-play Elo +2700 (chained); beat its author, but blunders against 2000-rated Chess.com bots: the self-play scale is not a human scale, hence the anchor |
+| 2026-12-04 | Self-play throughput by size, batch 512 | small 40.8k, medium (384×12, 23.7 M) 18.7k, 512×12 (38.4 M) 12.0k evals/s; FP8 on small +2% (FEASIBILITY §2) |
+| 2026-12-05 | Gating cost, gen 16 vs 15 (`bench_gating.py`) | old setting (100 games at 400 sims) 275 s (logged 280–315 s/gen); 200 games at 200 sims: old code 303 s, refilled rounds 244 s, + 32 leaves/batch 151 s |
+| 2026-12-05 | `medium-v1` gen 17 = `medium` bootstrapped on `small-v2`'s 64.9k games (2,753 steps, 13 min) | vs `small-v2` gen 16, 200 games at 200 sims: +129 =31 −40, 72.3% (+166 ± 46 Elo) before any self-play of its own |
+| 2026-12-05 | 384×14 (`medium-v2`) vs 384×12 (`medium-v1`), both bootstrapped, gen 17, 200 games at 200 sims | +53 =73 −74, 44.8% (−37 ± 39 Elo): deeper is not stronger on 65k games |
+| 2026-12-05 | Review (Codex + Antigravity) fixes | anchor: batch sized for multi-leaf search (would have crashed the loop at gen 5), Rust-side repetition history, UCI read deadlines, trigger on gated generation; gating: drain kept an early verdict with a later prefix, zero-variance rounds stopped at once |
+| 2026-12-05 | Inference `torch.compile` mode, 400×14, batch 512 | default 13.7k evals/s; `max-autotune-no-cudagraphs` 15.7–15.9k (+14–16%, same outputs; ~2 min tuning per new shape, cached); `reduce-overhead` 14.0k; dropping unused heads 13.7k (no gain); 5 heads of 80 13.2k, 8 of 50 10.7k |
+| 2026-12-05 | Gating, 200 games at 200 sims, 32 leaves (small-v2 16 vs 15) | 151 s → 130 s (max-autotune) → 110 s (finer batch buckets: gating's ~275-row halves no longer padded to 512) |
+| 2026-12-05 | Anchor at 800 nodes, 50 games vs an instant fake engine | 207 s → 41 s with 8 leaves per search per GPU call |
+| 2026-12-05 | Final config: 400×14, 10 heads of 40, from scratch (`medium400-v1`) | 29.0 M params, 14.4k evals/s (384×12: 17.0k same session), 8.1 GiB peak training with 2 micro-batches |
+| 2026-12-05 | Peak training memory, batch 1024 | 384×12 13.2 GiB, 384×14 15.0 GiB → OOM; with `train.micro_batches: 2` 6.8 / 7.9 GiB (FEASIBILITY §2) |
 
 ### You will learn
 How RL training really behaves (plateaus, collapses, recoveries), experiment discipline, and
@@ -406,6 +423,28 @@ custom properties) so every component draws from one set of tokens.
 | 5.7 | Training progress page (Elo chart + sample game per generation) | data visualisation |
 | 5.8 | PGN/FEN import/export, move-list navigation, CPU fallback, settings | polish |
 
+### Tasks
+- [x] `chesszero export` → `models/<run>/gen_XXXXX/` (ONNX fp32 + optional fp16, config,
+      meta, `reference.json`), verified against PyTorch (`test_export.py`).
+- [x] `OrtBackend`: DirectML → CPU, fixed-batch GPU sessions; cross-language check
+      `phase5_ort_matches_pytorch_reference` (`CHESSZERO_TEST_MODEL=<gen dir>`).
+- [x] `cz-engine`: `Engine::analyse` (one tree, virtual loss, multi-PV, stop, throttled
+      info, tree reuse), `raw_policy`, checkpoint scan, engine games + PGN (`matchplay`).
+- [x] `app/DESIGN.md` + tokens; Tauri 2 + SvelteKit (static) app: Play, Analyse, Engine
+      match, Progress, Settings.
+- [ ] The Progress page shows a chained-gating estimate until the ladder runs (Ordo is not
+      installed yet, so there is no `progress.json`); then it shows ladder Elo + CIs.
+- [ ] Installers and Hugging Face download: Phase 6.
+
+### Results
+| Date | What | Number |
+|---|---|---|
+| 2026-12-04 | ONNX export of `small-v2` gen 16 vs PyTorch, 100 positions | max abs diff 9.1e-6 (fp32), 6.1e-3 (fp16) |
+| 2026-12-04 | Search speed in the app, `small` net, 32 leaves/batch | 8,700 nodes/s DirectML (5070 Ti), 130-170 nodes/s CPU (5900X); details FEASIBILITY §10 |
+| 2026-12-04 | DirectML with fixed vs dynamic batch | fixed 1.6-6× faster: GPU sessions are compiled per batch size |
+| 2026-12-04 | Self-play + gating PGNs (Rust) loaded by chess.js | 4,524 games, 493,168 plies, 0 failures |
+| 2026-12-04 | Gen 16 vs gen 0 in the app, 2 games, 64 nodes | 1.5-0.5 (mate; threefold repetition) |
+
 ### Exit criteria
 - `cargo test -p cz-engine` covers `analyse` with `DummyBackend` (multi-PV sorted by visits,
   `stop` works, info throttled).
@@ -414,10 +453,18 @@ custom properties) so every component draws from one set of tokens.
   and watch gen A vs gen B.
 - Accessibility basics: keyboard move entry (type UCI/SAN), visible focus, sufficient contrast.
 
+**Status (2026-12-04): all met.** 21 `cz-engine` tests (multi-PV sorted by visits, stop
+from another thread, ≤ 5 infos/s, tree reuse, mate, PGN). The app, driven through its
+WebView, ran on DirectML and on `device: cpu` with the device in the header; played a full
+game against gen 16 (mated in 30 moves), imported a PGN, analysed every move into the eval
+graph, and ran gen 16 vs gen 0. Keyboard move entry (SAN/UCI), arrow-key navigation and a
+keyboard-operable eval graph; focus ring and text contrast ≥ 4.5:1 in both themes
+(app/DESIGN.md).
+
 ### Risks
 | Risk | Mitigation |
 |---|---|
-| ORT CUDA provider doesn't support sm_120 yet | CPU first (fine for small nets); DirectML; or a newer ORT build |
+| ORT CUDA provider doesn't support sm_120 yet | CPU first (fine for small nets); DirectML; or a newer ORT build. **Outcome:** DirectML works on sm_120 and is the default |
 | Frontend scope creep | Ship 5.1–5.4 first; 5.5–5.8 are increments |
 | Two rule engines (chess.js + Rust) disagree | Rust is the authority for engine moves; test PGNs from self-play load in chess.js |
 

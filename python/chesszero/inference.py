@@ -10,7 +10,7 @@ Four things make the GPU side fast (measured on RTX 5070 Ti; see docs/FEASIBILIT
    registered constant buffers (zero per-batch H2D index copies), fused directly with the
    network's forward pass.
 3. **``torch.compile``** (needs Triton; on Windows ``triton-windows``) fuses unpacking,
-   norms, activations and adds. Batches are padded to a multiple of ``BUCKET`` so only a
+   norms, activations and adds. Batches are padded to the next of ``BUCKETS`` so only a
    handful of shapes ever compile.
 4. **Asynchronous submit / wait with pinned buffers**, so the caller overlaps Rust MCTS
    work with GPU execution via :func:`pipelined`.
@@ -33,8 +33,27 @@ from chesszero.constants import NUM_PLANES, POLICY_SIZE
 from chesszero.data.format import _BLACK_TO_MOVE_BIT, _CONTIGUOUS_FLAG_BITS
 from chesszero.model.base import ChessNet, NetOutput
 
-BUCKET = 256
-"""Compiled inference pads batches up to a multiple of this (fewer distinct shapes)."""
+BUCKETS = (64, 128, 192, 256, 384, 512, 768, 1024)
+"""Compiled inference pads each batch up to the next of these sizes (then multiples of 512),
+so only a few shapes are compiled. Self-play batches are exactly 512; gating splits each
+batch between two nets (~275 rows each), which a coarser multiple-of-256 rule padded to 512.
+"""
+
+
+def bucket_size(n: int) -> int:
+    """The padded batch size for ``n`` rows (see ``BUCKETS``)."""
+    for b in BUCKETS:
+        if n <= b:
+            return b
+    return -(-n // 512) * 512
+
+
+COMPILE_MODE = "max-autotune-no-cudagraphs"
+"""``torch.compile`` mode for inference. Autotuning benchmarks several kernels for every
+matrix multiply and keeps the fastest. Measured on 400 x 14 (batch 512, 2026-12-05): 15.9k
+evals/s vs 13.7k with the default mode (+16%), identical outputs. Costs ~2 min of tuning per
+new batch shape (default: ~30 s), cached on disk for later runs. CUDA graphs
+(``reduce-overhead``) gave only +2%: the GPU, not Python, is the bottleneck."""
 
 PIPELINE_DEPTH = 2
 """Managers in flight at once: while the GPU evaluates one batch, Rust prepares the next."""
@@ -166,21 +185,26 @@ class InferenceNet:
             self._fp8_active = _maybe_quantize_fp8(self.net)
         self._compact = _CompactModel(self.net, self.dtype).to(self.device).eval()
         self.forward: Any = self._compact
-        self.bucket = 1
+        self.padded_size: Any = lambda n: n
         if compile and self.cuda:
             if _triton_available():
                 torch._dynamo.config.cache_size_limit = max(
                     64, torch._dynamo.config.cache_size_limit
                 )
-                self.forward = torch.compile(self._compact, dynamic=False)
-                self.bucket = BUCKET
+                import torch._inductor.config as inductor_config
+
+                # Keep the training log readable: no per-kernel autotuning tables.
+                inductor_config.autotune_num_choices_displayed = 0
+                inductor_config.max_autotune_report_choices_stats = False
+                self.forward = torch.compile(self._compact, dynamic=False, mode=COMPILE_MODE)
+                self.padded_size = bucket_size
             else:
                 warnings.warn(
                     "torch.compile needs Triton (on Windows: `uv pip install "
                     "triton-windows`); running inference in eager mode",
                     stacklevel=2,
                 )
-        max_batch = -(-max_batch // self.bucket) * self.bucket
+        max_batch = self.padded_size(max_batch)
         self.max_batch = max_batch
         self._buffers: list[dict[str, torch.Tensor]] = []
         if self.cuda:
@@ -210,7 +234,7 @@ class InferenceNet:
         start = torch.cuda.Event(enable_timing=True)
         start.record()
         # Pad to the bucket size (zeros decode to an empty board: harmless, discarded).
-        padded = -(-n // self.bucket) * self.bucket
+        padded = self.padded_size(n)
         # Stage through pinned memory so the copies are truly asynchronous.
         buf["pieces"][:n].numpy()[:] = pieces64
         buf["meta"][:n].numpy()[:] = meta

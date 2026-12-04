@@ -211,3 +211,71 @@ def test_matches_use_selfplay_policy_softmax_temperature() -> None:
     s = search_settings(cfg, for_match=True)
     assert s["policy_softmax_temp"] == 1.3 and s["dirichlet_epsilon"] == 0.0
     assert "policy_softmax_temp" not in search_settings(cfg)
+
+
+# ------------------------------------------------------------------- bootstrap
+
+
+def test_bootstrap_starts_a_bigger_net_from_another_runs_games(tmp_path: Path) -> None:
+    import dataclasses
+
+    from chesszero import cli
+    from chesszero.bootstrap import bootstrap_run
+    from chesszero.loop import run_loop
+    from chesszero.train.buffer import list_chunks
+    from chesszero.train.checkpoint import load_metas, read_state
+
+    src_cfg = _cfg(tmp_path)
+    run_loop(src_cfg, max_generations=2)  # data for generations 0 and 1
+    src = tmp_path / "t"
+
+    cfg = _cfg(tmp_path)
+    cfg.run.name = "big"
+    cfg.model = dataclasses.replace(SMALL, d_model=SMALL.d_model * 2)
+    meta = bootstrap_run(cfg, tmp_path / "big", src, steps=3)
+    big = tmp_path / "big"
+    assert meta["generation"] == 2 and meta["parent"] is None
+    assert meta["bootstrap"]["data_generations"] == [0, 1] and meta["train_steps_total"] == 3
+    assert meta["games_total"] == load_metas(src)[2]["games_total"]
+    assert sorted(load_metas(big)) == [2]  # the placeholder is gone
+    assert read_state(big) == {"generation": 2, "best_generation": 2, "stage": "selfplay"}
+    assert len(list_chunks(big / "selfplay", 1)) == len(list_chunks(src / "selfplay", 1))
+
+    with pytest.raises(FileExistsError):
+        bootstrap_run(cfg, big, src, steps=1)
+    state = run_loop(cfg, max_generations=3)  # carries on like any run
+    assert state["generation"] == 3 and sorted(load_metas(big)) == [2, 3]
+    assert cli.COMMANDS["bootstrap"]
+
+
+def test_micro_batches_give_the_same_update() -> None:
+    import torch
+
+    from chesszero.model import build_model
+    from chesszero.train.loss import chesszero_loss_tensors
+    from chesszero.train.trainer import _split_batch
+
+    torch.manual_seed(0)
+    model = build_model(SMALL)
+    n = 8
+    policy = torch.rand(n, POLICY_SIZE)
+    batch = {
+        "planes": torch.randn(n, 22, 8, 8),
+        "policy": policy / policy.sum(dim=1, keepdim=True),
+        "legal_mask": torch.ones(n, POLICY_SIZE, dtype=torch.bool),
+        "wdl": torch.softmax(torch.randn(n, 3), dim=1),
+        "root_wdl": torch.softmax(torch.randn(n, 3), dim=1),
+        "plies_left": torch.rand(n) * 100,
+    }
+
+    def grads(parts: int) -> list[torch.Tensor]:
+        model.zero_grad()
+        for part in _split_batch(batch, parts):
+            loss, _ = chesszero_loss_tensors(model(part["planes"]), part)
+            (loss / parts).backward()
+        return [p.grad.clone() for p in model.parameters() if p.grad is not None]
+
+    for a, b in zip(grads(1), grads(4), strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-6)
+    with pytest.raises(ValueError, match="divisible"):
+        _split_batch(batch, 3)

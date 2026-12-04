@@ -61,6 +61,10 @@ def decide_early(
         return None
     s = score(wins, draws, losses)
     se = score_stderr(wins, draws, losses) if stderr is None else stderr
+    if se <= 0.0:
+        # Every pair scored the same (e.g. all drawn): the estimate says "no variance",
+        # which would stop the match on the spot. Never stop early on that.
+        return None
     margin = EARLY_STOP_Z * se
     bar = cfg.threshold if cfg.mode == "gate" else cfg.regression_floor
     if s - margin >= bar:

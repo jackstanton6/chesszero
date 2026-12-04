@@ -139,6 +139,9 @@ class WindowCfg:
 @dataclass
 class TrainCfg:
     batch_size: int = 1024
+    # Split each batch into this many micro-batches (gradient accumulation): the same update
+    # with ~1/k of the activation memory. Bigger nets need it at batch 1024 on 16 GB.
+    micro_batches: int = 1
     optimizer: str = "adamw"
     lr: float = 1e-3
     adam_beta2: float = 0.98  # adapts faster to non-stationary RL targets than 0.999
@@ -173,6 +176,13 @@ class GatingCfg:
     # interval is clearly above or below the bar (eval.gating.decide_early). 0 = always
     # play all `games` in one go. Must be a multiple of 4.
     round_games: int = 100
+    # Adjudicate a match game as lost when the side to move's own search values it below
+    # this (W - L) on two consecutive moves. None plays every game to the end.
+    resign_threshold: float | None = None
+    # Leaves one game may add to each batch in matches (overrides search.max_leaves_per_tree
+    # there only). A match's wall time is its longest game's moves one after another, so
+    # more leaves per batch shorten it: 8 -> 32 cut 200 games at 200 sims from 244 s to 151 s.
+    max_leaves_per_tree: int | None = None
 
 
 @dataclass
@@ -181,10 +191,16 @@ class AnchorCfg:
 
     enabled: bool = False
     engine_path: str = "stockfish"
-    uci_elo: int = 1800
+    every_n_generations: int = 5  # in `chesszero loop`, after gating; also the final net
     games: int = 200
-    our_nodes: int = 800
+    # Rounds of this many games, each at the Stockfish level nearest the current estimate.
+    round_games: int = 100
+    start_elo: int = 1500  # first round's level when no earlier generation was anchored
+    our_nodes: int = 800  # the app's default play budget
     their_movetime_ms: int = 100
+    engines: int = 0  # parallel single-threaded Stockfish processes; 0 = half the CPU threads
+    # Leaves our search adds per GPU call (virtual loss): 800 sims as ~100 calls instead of 800.
+    leaves_per_search: int = 8
 
 
 @dataclass
@@ -193,7 +209,6 @@ class LadderCfg:
     opponents_per_entrant: int = 6
     games_per_pair: int = 100
     sims: int = 200
-    ordo_path: str = "ordo"
     anchor: AnchorCfg = field(default_factory=AnchorCfg)
 
 

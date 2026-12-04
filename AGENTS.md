@@ -23,6 +23,22 @@ cargo test --workspace --exclude cz-py --release -- --include-ignored
 .venv/Scripts/python -m ruff check python scripts
 .venv/Scripts/python -m ruff format --check python scripts
 CHESSZERO_PHASE=3 .venv/Scripts/python -m pytest -q python/tests
+
+# Ratings and bigger nets (Stockfish 19 lives in the gitignored tools/stockfish/)
+.venv/Scripts/chesszero anchor --config configs/small.yaml --generation 16   # Elo vs Stockfish UCI_Elo
+.venv/Scripts/python scripts/elo_progress.py --config configs/small.yaml     # self-play + anchored Elo
+.venv/Scripts/chesszero bootstrap --config <bigger.yaml> --source runs/small-v2   # warm start
+.venv/Scripts/python scripts/bench_gating.py --config configs/small.yaml --a 16 --b 15 --variant sims=200
+
+# Desktop app (Phase 5; app/ is its own Cargo workspace and npm project)
+uv pip install -e ".[export]"                                   # onnx, onnxscript, onnxruntime
+.venv/Scripts/chesszero export --config configs/small.yaml --all --fp16   # -> models/<run>/
+cargo clippy -p cz-engine -p cz-infer --all-targets --features cz-engine/directml -- -D warnings
+CHESSZERO_TEST_MODEL=E:/chesszero/models/small-v2/gen_00016 cargo test -p cz-engine --release --features directml phase5_ort
+cargo run --release -p cz-engine --features directml --example bench_analyse -- models/small-v2/gen_00016 gpu
+cd app && npm run check && npm run build                        # frontend type-check + build
+cd app/src-tauri && cargo clippy --all-targets -- -D warnings
+cd app && npm run tauri dev                                     # CHESSZERO_MODELS=<models/run> picks the folder
 ```
 
 Tests marked `@pytest.mark.phase(n)` (Python) or named `phase<n>_*` (Rust) belong to phase

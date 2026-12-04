@@ -66,6 +66,17 @@ def _to_device(
     return out
 
 
+def _split_batch(batch: dict[str, torch.Tensor], parts: int) -> list[dict[str, torch.Tensor]]:
+    """``batch`` cut into ``parts`` equal micro-batches along dim 0 (every field is per-sample)."""
+    if parts <= 1:
+        return [batch]
+    n = next(iter(batch.values())).shape[0]
+    if n % parts:
+        raise ValueError(f"batch_size {n} is not divisible by train.micro_batches {parts}")
+    size = n // parts
+    return [{k: v[i * size : (i + 1) * size] for k, v in batch.items()} for i in range(parts)]
+
+
 def _no_decay_param(name: str, param: torch.Tensor) -> bool:
     """Exclude 1-D params (biases, norms) and positional embeddings from weight decay."""
     if param.ndim < 2:
@@ -178,6 +189,7 @@ def train_generation(
     log_every: int = 50,
     train_cache: dict[str, object] | None = None,
     init_from: int | None = None,
+    steps: int | None = None,
 ) -> TrainResult:
     """Train checkpoint ``generation`` into checkpoint ``generation + 1``.
 
@@ -185,6 +197,8 @@ def train_generation(
     window from disk or recompiling ``torch.compile`` graphs. ``init_from`` (another
     generation, normally the best net) starts from that checkpoint's weights and
     optimiser instead of ``generation``'s; see ``loop.py``, "regression rollback".
+    ``steps`` overrides the number of training steps (``chesszero bootstrap`` trains a
+    fresh net on a whole window, not just the newest generation's share).
 
     Raises ``RuntimeError`` (and saves nothing) if training left non-finite weights, so
     a NaN never becomes a checkpoint; the loop stays at the ``train`` stage.
@@ -262,7 +276,10 @@ def train_generation(
 
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp == torch.float16))
 
-    steps = steps_for_generation(new_samples, cfg.train.batch_size, cfg.train.target_sample_reuse)
+    if steps is None:
+        steps = steps_for_generation(
+            new_samples, cfg.train.batch_size, cfg.train.target_sample_reuse
+        )
     model.train()
     sums: dict[str, float] = {}
     window_t: dict[str, torch.Tensor] = {}
@@ -275,19 +292,26 @@ def train_generation(
         for group in opt.param_groups:
             group["lr"] = lr
         batch = _to_device(raw_batch, device)
-        with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
-            planes = unpack_planes_torch(batch["pieces"], batch["meta"], dtype=amp)
-            out = train_fn(planes)  # type: ignore[operator]
-        loss, metrics_t = chesszero_loss_tensors(out, batch, **_loss_weights(cfg))
         opt.zero_grad(set_to_none=True)
+        # Gradient accumulation: k micro-batches, each loss weighted 1/k, give exactly the
+        # full batch's mean-loss gradient with ~1/k of the activation memory.
+        k = max(1, cfg.train.micro_batches)
+        metrics_t: dict[str, torch.Tensor] = {}
+        for part in _split_batch(batch, k):
+            with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
+                planes = unpack_planes_torch(part["pieces"], part["meta"], dtype=amp)
+                out = train_fn(planes)  # type: ignore[operator]
+            loss, part_metrics = chesszero_loss_tensors(out, part, **_loss_weights(cfg))
+            (scaler.scale(loss / k) if scaler.is_enabled() else loss / k).backward()
+            for name, v in part_metrics.items():
+                v = v.detach() / k
+                metrics_t[name] = v if name not in metrics_t else metrics_t[name] + v
         if scaler.is_enabled():
-            scaler.scale(loss).backward()
             scaler.unscale_(opt)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
             scaler.step(opt)
             scaler.update()
         else:
-            loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
             opt.step()
         step += 1

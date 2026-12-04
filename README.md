@@ -40,7 +40,7 @@ flowchart LR
     C -->|candidate net| D{"⚖️ Evaluate<br/>candidate vs best<br/>(gating match)"}
     D -->|"wins ≥ 55%:<br/>promote"| A
     D -->|"otherwise:<br/>keep the old best,<br/>gather more data"| A
-    D -.->|every few generations| E["📈 Elo ladder<br/>(Ordo)"]
+    D -.->|every few generations| E["📈 Elo: ladder +<br/>Stockfish anchor"]
 ```
 
 1. **Self-play.** The current best network plays games against itself. Each move comes
@@ -86,13 +86,13 @@ chesszero/
 │   ├── model/               transformer + ResNet fallback, one interface
 │   ├── selfplay/            self-play driver (Rust games, PyTorch batches)
 │   ├── train/               replay buffer, loss, trainer, checkpoints
-│   ├── eval/                gating, Elo ladder (Ordo), UCI client, WDL→cp
+│   ├── eval/                gating, Elo fits + ladder, Stockfish anchor, UCI, WDL→cp
 │   ├── export/              safetensors, ONNX, Hugging Face model card
 │   └── data/                training-data chunk format (.npz)
 ├── python/tests/            pytest (phase-gated)
 ├── configs/                 YAML experiment configs (debug, tiny, small, medium, resnet)
 ├── scripts/                 check_env.py (Phase 0), bench_selfplay.py (Phase 3)
-├── app/                     Tauri desktop app (generated in Phase 5)
+├── app/                     Tauri 2 + Svelte desktop app (see app/README.md)
 ├── docs/                    PLAN, ARCHITECTURE, FEASIBILITY, GLOSSARY
 └── .github/workflows/ci.yml Rust fmt/clippy/test + Python ruff/pytest
 ```
@@ -130,6 +130,15 @@ python scripts/bench_selfplay.py                                          # (Pha
 chesszero loop --config configs/small.yaml                                # (Phase 4) the real run
 tensorboard --logdir runs/small-v2/tb                                     # (Phase 4) live graphs, incl. elo/best
 python scripts/elo_progress.py --config configs/small.yaml                # (Phase 4) Elo table + elo.svg
+# Stockfish 19 (GPL, run as a separate program) goes in the gitignored tools/stockfish/:
+#   gh release download sf_19 -R official-stockfish/Stockfish -p "stockfish-windows-x86-64-universal.zip"
+chesszero anchor --config configs/small.yaml --generation 16              # (Phase 4) Elo on Stockfish's scale
+chesszero loop --config configs/medium.yaml                               # (Phase 4) 400x14 net, anchors every 5 gens
+
+# 5. The desktop app (Phase 5): export generations to ONNX, then run it (needs Node.js)
+uv pip install -e ".[export]"
+chesszero export --config configs/small.yaml --all --fp16                 # -> models/small-v2/gen_*
+cd app; npm install; $env:CHESSZERO_MODELS="$PWD\..\models\small-v2"; npm run tauri dev
 ```
 
 ## Hardware requirements
@@ -182,7 +191,7 @@ from AlphaZero, Leela Chess Zero, KataGo or Stockfish.
   [PyO3](https://pyo3.rs), [maturin](https://www.maturin.rs), [PyTorch](https://pytorch.org),
   [ort](https://ort.pyke.io) / ONNX Runtime, [Tauri](https://tauri.app),
   [cm-chessboard](https://github.com/shaack/cm-chessboard), [chess.js](https://github.com/jhlywa/chess.js),
-  [Ordo](https://github.com/michiguel/Ordo) (run as an external tool).
+  [Stockfish](https://stockfishchess.org) (the Elo anchor; run as an external program).
 
 ## Licence
 

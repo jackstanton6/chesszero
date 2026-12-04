@@ -22,6 +22,23 @@ pub enum Device {
     Cpu,
 }
 
+impl std::fmt::Display for Device {
+    /// What the app shows as "running on".
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Device::Cuda { device_id } => write!(f, "CUDA (GPU {device_id})"),
+            Device::DirectMl { device_id } => write!(f, "DirectML (GPU {device_id})"),
+            Device::Cpu => f.write_str("CPU"),
+        }
+    }
+}
+
+impl Device {
+    pub fn is_gpu(&self) -> bool {
+        !matches!(self, Device::Cpu)
+    }
+}
+
 /// Raw network outputs for a batch of `n` positions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetOutput {
@@ -37,6 +54,13 @@ pub struct NetOutput {
 pub trait NetBackend: Send {
     /// `planes` holds `n * NUM_PLANES * 64` floats (plane-major per position).
     fn run(&mut self, planes: &[f32]) -> Result<NetOutput, InferError>;
+}
+
+/// A boxed backend is a backend, so code can pick one at run time (ONNX or dummy).
+impl<B: NetBackend + ?Sized> NetBackend for Box<B> {
+    fn run(&mut self, planes: &[f32]) -> Result<NetOutput, InferError> {
+        (**self).run(planes)
+    }
 }
 
 /// Uniform policy logits (all zero) and a certain draw. No model needed.
