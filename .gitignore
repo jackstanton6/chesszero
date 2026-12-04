@@ -12,6 +12,7 @@ __pycache__/
 .mypy_cache/
 # Built extension module (maturin develop / editable install)
 python/chesszero/*.pyd
+python/chesszero/*.pdb
 python/chesszero/*.so
 
 # Training runs, data, models (large; never commit)

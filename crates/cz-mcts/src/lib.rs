@@ -33,3 +33,4 @@ pub use config::SearchConfig;
 pub use evaluator::{Evaluation, Evaluator, RolloutEvaluator, UniformEvaluator};
 pub use game::{Game, Wdl};
 pub use search::{LeafRequest, Search};
+pub use tree::Proven;

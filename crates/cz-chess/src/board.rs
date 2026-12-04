@@ -41,12 +41,66 @@ pub enum Outcome {
     Draw(DrawReason),
 }
 
-/// A position plus the hashes of every earlier position in the game.
+/// Inline-first repetition history since the last irreversible move (pawn push or
+/// capture). Most chess positions have `halfmove_clock <= 16`, so cloning a `Position`
+/// inside MCTS `select_leaf` avoids any heap allocation in the common case, spilling to
+/// a `Vec` only during long quiet sequences.
+#[derive(Debug, Clone)]
+enum RepHistory {
+    Inline { buf: [u64; 16], len: u8 },
+    Heap(Vec<u64>),
+}
+
+impl RepHistory {
+    fn new() -> Self {
+        Self::Inline {
+            buf: [0; 16],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            // Back to the inline buffer: a cleared heap vector would keep every later
+            // `Position::clone` (one per MCTS simulation) allocating for the rest of the game.
+            Self::Heap(_) => *self = Self::new(),
+        }
+    }
+
+    fn push(&mut self, hash: u64) {
+        match self {
+            Self::Inline { buf, len } if (*len as usize) < buf.len() => {
+                buf[*len as usize] = hash;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(32);
+                v.extend_from_slice(&buf[..*len as usize]);
+                v.push(hash);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(hash),
+        }
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// A position plus the hashes of earlier positions since the last irreversible move.
 #[derive(Debug, Clone)]
 pub struct Position {
     board: Board,
-    /// [`repetition_key`]s of positions *before* the current one, oldest first.
-    history: Vec<u64>,
+    /// [`repetition_key`]s of positions *before* the current one since the last
+    /// irreversible move, oldest first.
+    history: RepHistory,
+    /// Total plies played since this `Position` was created.
+    ply: u32,
 }
 
 impl Position {
@@ -54,7 +108,8 @@ impl Position {
     pub fn startpos() -> Self {
         Self {
             board: Board::default(),
-            history: Vec::new(),
+            history: RepHistory::new(),
+            ply: 0,
         }
     }
 
@@ -65,7 +120,8 @@ impl Position {
             .map_err(|_| ChessError::InvalidFen(fen.to_string()))?;
         Ok(Self {
             board,
-            history: Vec::new(),
+            history: RepHistory::new(),
+            ply: 0,
         })
     }
 
@@ -85,7 +141,7 @@ impl Position {
 
     /// Number of plies played since this `Position` was created.
     pub fn ply(&self) -> usize {
-        self.history.len()
+        self.ply as usize
     }
 
     /// All legal moves (cozy-chess castling convention: king-takes-rook).
@@ -104,7 +160,14 @@ impl Position {
         self.board
             .try_play(mv)
             .map_err(|_| ChessError::IllegalMove(format!("{mv}")))?;
-        self.history.push(before);
+        self.ply += 1;
+        // Pawn moves and captures reset halfmove_clock to 0 and are irreversible:
+        // no earlier position can ever recur.
+        if self.board.halfmove_clock() == 0 {
+            self.history.clear();
+        } else {
+            self.history.push(before);
+        }
         Ok(())
     }
 
@@ -116,10 +179,13 @@ impl Position {
     /// move, i.e. within the last `halfmove_clock` plies) can repeat, and only every
     /// second one has the same side to move, so that is all we scan.
     pub fn repetitions(&self) -> u8 {
+        let slice = self.history.as_slice();
+        let window = (self.board.halfmove_clock() as usize).min(slice.len());
+        if window < 2 {
+            return 0;
+        }
         let key = repetition_key(&self.board);
-        let window = (self.board.halfmove_clock() as usize).min(self.history.len());
-        let count = self
-            .history
+        let count = slice
             .iter()
             .rev()
             .take(window)
@@ -161,6 +227,69 @@ impl Position {
     /// Standard UCI notation (`e1g1` for castling, `e7e8q` for promotion).
     pub fn to_uci(&self, mv: Move) -> String {
         self.to_standard(mv).to_string()
+    }
+
+    /// Standard Algebraic Notation (`Nf3`, `exd5`, `O-O`, `e8=Q+`, `Qh4#`), as used in PGN.
+    ///
+    /// Disambiguation follows the PGN standard: add the origin file if that is enough to
+    /// tell two same-type pieces apart, else the rank, else both.
+    pub fn to_san(&self, mv: Move) -> String {
+        let board = &self.board;
+        let us = self.side_to_move();
+        let piece = board.piece_on(mv.from).expect("move starts on a piece");
+        let mut san = String::new();
+
+        if piece == Piece::King && board.colored_pieces(us, Piece::Rook).has(mv.to) {
+            san.push_str(if mv.to.file() > mv.from.file() {
+                "O-O"
+            } else {
+                "O-O-O"
+            });
+        } else {
+            let capture = board.colors(!us).has(mv.to)
+                || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
+            if piece == Piece::Pawn {
+                if capture {
+                    san.push_str(&mv.from.file().to_string());
+                }
+            } else {
+                san.push_str(&piece.to_string().to_uppercase());
+                let mut rivals = Vec::new();
+                board.generate_moves_for(board.colored_pieces(us, piece), |piece_moves| {
+                    if piece_moves.from != mv.from && piece_moves.to.has(mv.to) {
+                        rivals.push(piece_moves.from);
+                    }
+                    false
+                });
+                if !rivals.is_empty() {
+                    let file_unique = rivals.iter().all(|s| s.file() != mv.from.file());
+                    let rank_unique = rivals.iter().all(|s| s.rank() != mv.from.rank());
+                    if file_unique {
+                        san.push_str(&mv.from.file().to_string());
+                    } else if rank_unique {
+                        san.push_str(&mv.from.rank().to_string());
+                    } else {
+                        san.push_str(&mv.from.to_string());
+                    }
+                }
+            }
+            if capture {
+                san.push('x');
+            }
+            san.push_str(&mv.to.to_string());
+            if let Some(promo) = mv.promotion {
+                san.push('=');
+                san.push_str(&promo.to_string().to_uppercase());
+            }
+        }
+
+        let mut after = self.board.clone();
+        after.play(mv);
+        if !after.checkers().is_empty() {
+            let mated = !after.generate_moves(|_| true);
+            san.push(if mated { '#' } else { '+' });
+        }
+        san
     }
 
     /// The same move with castling written as the king's two-square move (`e1g1`)
@@ -264,6 +393,19 @@ fn insufficient_material(board: &Board) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase4_rep_history_clear_returns_to_inline() {
+        let mut h = RepHistory::new();
+        for i in 0..20 {
+            h.push(i);
+        }
+        assert!(matches!(h, RepHistory::Heap(_)));
+        h.clear();
+        assert!(matches!(h, RepHistory::Inline { len: 0, .. }));
+        h.push(7);
+        assert_eq!(h.as_slice(), &[7]);
+    }
 
     #[test]
     fn startpos_has_twenty_moves() {
@@ -426,5 +568,45 @@ mod tests {
         assert_eq!(pos.repetitions(), 1);
         play_all(&mut pos, &["e2e4"]);
         assert_eq!(pos.repetitions(), 0);
+    }
+
+    fn san(fen: &str, uci: &str) -> String {
+        let pos = Position::from_fen(fen).unwrap();
+        pos.to_san(pos.parse_uci(uci).unwrap())
+    }
+
+    #[test]
+    fn phase2_san_basics() {
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        assert_eq!(san(start, "e2e4"), "e4");
+        assert_eq!(san(start, "g1f3"), "Nf3");
+        let castles = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
+        assert_eq!(san(castles, "e1g1"), "O-O");
+        assert_eq!(san(castles, "e1c1"), "O-O-O");
+        // Pawn capture, en passant, promotion with check.
+        let caps = "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1";
+        assert_eq!(san(caps, "e5d6"), "exd6");
+        let promo = "8/4P3/8/8/8/8/8/k3K3 w - - 0 1";
+        assert_eq!(san(promo, "e7e8q"), "e8=Q");
+        assert_eq!(san("k7/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7e8q"), "e8=Q+");
+        assert_eq!(san(promo, "e7e8n"), "e8=N");
+    }
+
+    #[test]
+    fn phase2_san_check_mate_and_disambiguation() {
+        // Fool's mate.
+        let fools = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2";
+        assert_eq!(san(fools, "d8h4"), "Qh4#");
+        // Two knights can reach d2: file disambiguates.
+        let knights = "4k3/8/8/8/8/8/8/1N2KN2 w - - 0 1";
+        assert_eq!(san(knights, "b1d2"), "Nbd2");
+        // Two rooks on one file: rank disambiguates.
+        let rooks = "4k3/R7/8/8/8/8/8/R3K3 w - - 0 1";
+        assert_eq!(san(rooks, "a1a4"), "R1a4");
+        // Three queens: neither file nor rank alone is enough.
+        let queens = "8/5k2/8/8/4Q2Q/8/8/K6Q w - - 0 1";
+        assert_eq!(san(queens, "h4e1"), "Qh4e1");
+        // Capture by a piece.
+        assert_eq!(san("4k3/8/8/3p4/8/2N5/8/4K3 w - - 0 1", "c3d5"), "Nxd5");
     }
 }

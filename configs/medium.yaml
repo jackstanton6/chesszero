@@ -1,5 +1,4 @@
-# Medium transformer (~15 M params): for pushing past ~2000 if `small` saturates.
-# About 3x slower self-play per position than `small` (estimate; see FEASIBILITY.md).
+# Medium transformer (~23.7 M params: 18.9 M trunk + 4.8 M smolgen): for pushing past ~2000 if `small` saturates.
 run:
   name: medium-v1
 
@@ -9,20 +8,58 @@ model:
   n_layers: 12
   n_heads: 12
   ffn_dim: 768
+  rel_pos_bias: true
+  smolgen: true
+  smolgen_hidden: 128     # see docs/FEASIBILITY.md, "Phase 4 network"
+  smolgen_gen_size: 64
+  qk_norm: true
+  swiglu: true
+  rms_norm: true
+  input_mlp: true
+  policy_head_dim: 128
   value_hidden: 128
+  moves_left_head: true
+  aux_root_wdl_head: true
+
+search:
+  dynamic_fpu: true
+  dynamic_dirichlet_alpha: true
+  forced_playout_k: 2.0
+  policy_target_pruning: true
 
 selfplay:
+  # Phase 3 measured: medium saturates GPU from batch 256 (concurrent_games = 512).
   concurrent_games: 512
   sims_full: 400
-  sims_fast: 80
+  sims_fast: 64
   p_full: 0.25
+  temperature: 1.0
+  temperature_end: 0.25
+  temperature_plies: 30
+  temperature_q_cutoff: 0.15
   games_per_generation: 5000
+  early_generations: 5
+  early_games_per_generation: 1500
+  early_sims_full: 200
+  early_sims_fast: 40
 
 train:
   batch_size: 1024
   lr: 0.0003
+  adam_beta2: 0.98
   warmup_steps: 2000
+  ema_decay: 0.996
+  value_q_mix: 0.25
+  value_q_mix_from_generation: 10
+  aux_root_wdl_weight: 0.25
+  precision: bf16
+  compile: true
+  prefetch: true
+  eval_holdout: true
 
 gating:
-  games: 400
+  mode: gate
+  latest_from_generation: 10
+  games: 200
   sims: 400
+  round_games: 100

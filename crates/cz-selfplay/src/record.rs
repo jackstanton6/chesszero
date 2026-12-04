@@ -28,8 +28,12 @@ pub struct TrainingSample {
 /// A finished game.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GameRecord {
+    /// 0-based number of this game in the order games were started by its manager.
+    pub game_index: u64,
     /// Moves in standard UCI notation, from the start position.
     pub moves_uci: Vec<String>,
+    /// The same moves in SAN (`Nf3`, `O-O`), for PGN files.
+    pub moves_san: Vec<String>,
     /// How it ended (`Decisive` also covers resignation; see `resigned`).
     pub outcome: Outcome,
     pub resigned: bool,
@@ -40,6 +44,11 @@ pub struct GameRecord {
     pub would_have_resigned: Option<char>,
     /// Number of uniformly random opening plies played.
     pub random_opening_plies: u32,
+    /// Simulations budgeted afresh over the game (reused visits excluded; a search
+    /// that ended early on a terminal leaf still counts its full budget) and the number
+    /// of searches. `fresh_sims / searches` is the real cost per move.
+    pub fresh_sims: u64,
+    pub searches: u32,
     /// Samples from full-search moves only.
     pub samples: Vec<TrainingSample>,
 }

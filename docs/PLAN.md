@@ -180,21 +180,22 @@ is about **correctness, not strength**.
 | 2.6 | `chesszero loop` with resume | the generation lifecycle and what state an RL run must keep |
 
 ### Tasks
-- [ ] 2.1 Implement `ChessTransformer` (start with `nn.TransformerEncoderLayer`,
+- [x] 2.1 Implement `ChessTransformer` (start with `nn.TransformerEncoderLayer`,
       `norm_first=True`), then `test_transformer_shapes`. Overfit a single batch of 64
       random targets to near-zero loss (this proves the gradients flow).
-- [ ] 2.2 Optional: add a `Game` impl for tic-tac-toe in Python-callable form (or a small
+- [ ] 2.2 *(Skipped: went straight to chess.)* Optional: add a `Game` impl for tic-tac-toe in Python-callable form (or a small
       pure-Python loop) with a 2-layer MLP; train until it never loses to perfect play.
       Half a weekend, and it de-risks everything after it.
-- [ ] 2.3 Implement `SelfPlayManager::prepare_batch / apply_batch / drain_finished`, Dirichlet
+- [x] 2.3 Implement `SelfPlayManager::prepare_batch / apply_batch / drain_finished`, Dirichlet
       noise, temperature, `legal_move_priors`, `max_plies`, PGN writing, and the Python driver.
-- [ ] 2.4 Implement `unpack_planes` (test it against Rust `write_planes` via `encode_fen`),
+- [x] 2.4 Implement `unpack_planes` (test it against Rust `write_planes` via `encode_fen`),
       `ReplayBuffer`, `chesszero_loss`, `train_generation`, `save/load_checkpoint`.
-- [ ] 2.5 Implement `play_match`; gating with `mode: gate`.
-- [ ] 2.6 Wire up `chesszero loop` with `state.json` and a `PAUSE` file; kill the process in
+- [x] 2.5 Implement `play_match`; gating with `mode: gate`.
+- [x] 2.6 Wire up `chesszero loop` with `state.json` and a `PAUSE` file; kill the process in
       the middle of training and confirm it resumes.
-- [ ] Run `configs/debug.yaml` for a few generations (CPU OK), then `configs/tiny.yaml` on
+- [x] Run `configs/debug.yaml` for a few generations (CPU OK), then `configs/tiny.yaml` on
       the GPU for ~10 generations (one or two evenings of GPU time).
+      (After the throughput work a `tiny` generation takes about 5 minutes; see FEASIBILITY.md.)
 
 ### You will learn
 PyTorch and transformers from the ground up, the AlphaZero algorithm end to end, and how to
@@ -208,6 +209,22 @@ tell whether an RL system is learning (loss curves are not enough: matches are).
   the policy loss on a held-out chunk is clearly below its gen-1 value.
 - Mate-in-1 sanity check: on 50 mate-in-1 positions you set up by hand (written as FEN, no
   engine needed), the 200-simulation search finds the mate in ≥ 90%.
+
+**Results (2026-12-04, run `tiny-v1`): all met.**
+
+| Criterion | Result |
+|---|---|
+| `CHESSZERO_PHASE=2 pytest` | passes (CI runs phase 2) |
+| ≥ 10 generations, resume after a forced kill | 10 generations; killed mid-training (`taskkill /F /T`) in gen 0, restarted, the train stage was redone from checkpoint 0 and the run carried on |
+| gen 10 vs gen 0, 200 games at 200 sims | **+197 =0 −3 (98.5% ± 1.7%)** |
+| Held-out policy loss (gen-10 games) | gen 1: 2.937 (KL 0.587) → gen 10: 2.775 (KL 0.425); value loss 1.125 → 0.793, value accuracy 35% → 63% |
+| Mate-in-1, 200 sims | 42/50 at first (a trained policy gives unusual mates tiny priors). Fixed by the mate-in-one shortcut (ARCHITECTURE §9): **50/50** |
+
+Other observations: gating promoted 8 of 10 candidates (gens 7 and 9 rejected at 53% and
+50.5%); per-generation gains shrank from 95% to 55–58% as expected; draw rate stayed at
+23–31% with no colour bias; sample games are legal but weak (gen 10 still hangs its queen).
+`scripts/mate_in_1.py` and `scripts/heldout_loss.py` reproduce the checks; the suite is
+generated from seeded random games by `scripts/make_mate_in_1.py`.
 
 ### Risks
 | Risk | Mitigation |
@@ -237,11 +254,13 @@ tell whether an RL system is learning (loss curves are not enough: matches are).
 | 3.5 | (Optional) `torch.compile` / CUDA graphs; design B via `OrtBackend` | when the easy wins are gone |
 
 ### Tasks
-- [ ] Benchmark evals/s and games/hour for tiny, small and ResNet at batch sizes 256, 512 and 1024.
-- [ ] Profile and fix the top bottleneck, re-measure, repeat 2–3 times.
-- [ ] Implement `Search::advance` (tree reuse), resign with disabled fraction, and PCR.
-- [ ] Measure storage per game and the real chunk size.
-- [ ] **Update FEASIBILITY.md** "Measured" columns and the time-to-target estimates.
+- [x] Benchmark evals/s and games/hour for tiny, small and ResNet at batch sizes 256, 512 and 1024.
+      (Done for tiny, small and medium with `scripts/bench_selfplay.py`; the ResNet is built in
+      Phase 4 and benchmarked there.)
+- [x] Profile and fix the top bottleneck, re-measure, repeat 2–3 times.
+- [x] Implement `Search::advance` (tree reuse), resign with disabled fraction, and PCR.
+- [x] Measure storage per game and the real chunk size.
+- [x] **Update FEASIBILITY.md** "Measured" columns and the time-to-target estimates.
 
 ### You will learn
 Where the time goes in self-play RL (search vs inference vs glue); batched leaf evaluation and
@@ -255,6 +274,29 @@ reuse) buy training signal per GPU-hour.
 - `small` config: ≥ 1,500 games/hour (about the 50% mark of the estimate). If you are below
   that, revisit the model size before Phase 4.
 - `CHESSZERO_PHASE=3 pytest` passes (add tests for tree reuse and PCR bookkeeping).
+
+**Results (2026-12-04): all met.**
+
+| Criterion | Result |
+|---|---|
+| Benchmark table, ≥ 2 sizes | tiny 160–185k, small 51–54k, medium 26k evals/s (FEASIBILITY §2) |
+| GPU ≥ 80% busy, `small` | **99–100%** by CUDA events (87–93% by nvidia-smi sampling) |
+| `small` ≥ 1,500 games/hour | **~11–17k games/hour** projected (measured evals/s ÷ measured sims/move × 90–130 plies) |
+| `CHESSZERO_PHASE=3 pytest` | passes; Rust `phase3_*` tests cover `Search::advance` and PCR bookkeeping |
+
+The bottleneck chain, one fix at a time (evals/s for `tiny` unless noted):
+
+| Step | Bottleneck found | Fix | Result |
+|---|---|---|---|
+| 1 | GPU idle during Rust work; one CPU core | two pipelined managers; rayon; GIL released | 48k → 78k |
+| 2 | autocast: fp32 LayerNorm, casts, no fused path | bf16 inference copy; compact inputs unpacked on the GPU | → 145k |
+| 3 | LayerNorm 32% of GPU time | compile-friendly encoder block + `torch.compile` | → 181–188k |
+| 4 | gating tail: tiny batches, 85% of each generation | multi-leaf match batching (virtual loss) | gating 800 s → 150 s |
+| 5 | wasted search: subtree thrown away every move | tree reuse | 15–20% fewer evals per game |
+| 6 | (`small`) is anything left besides the network? | CUDA events: pipeline speed = compiled forward speed | nothing left; CUDA graphs tried, rejected |
+
+Also in this phase: resignation's false-positive check now adjusts the threshold
+automatically (ARCHITECTURE §10), and storage is measured at ~2 KB per game (FEASIBILITY §7).
 
 ### Risks
 | Risk | Mitigation |
@@ -305,13 +347,20 @@ Then compare:
   the stalled net, switch architecture and continue with the same data.
 
 ### Tasks
-- [ ] Implement the ResNet (`test_resnet_shapes`), ladder, Ordo wrapper, UCI client and anchor.
+- [x] Implement the ResNet (`test_resnet_shapes`), ladder, Ordo wrapper and UCI client.
+- [ ] Wire the Stockfish anchor (`AnchorCfg` and `eval/uci.py` exist; nothing calls them yet).
 - [ ] Bake-off and decision (write it up in the JOURNAL with numbers).
 - [ ] Long run: weekly ladder review; LR drop ×0.3 when the ladder flattens; switch gating
       to `latest` if the rejection rule in ARCHITECTURE §12 fires.
 - [ ] Anchor every ~30 generations: 200 games vs Stockfish `UCI_Elo` 1500/1800/2100 at fixed
       settings.
 - [ ] Back up `checkpoints/` (weights only) weekly to a second disk.
+
+### Results so far
+| Date | What | Number |
+|---|---|---|
+| 2026-12-04 | `small` (Phase 4 net, smolgen 128 × 64, 11.1 M params) self-play throughput, batch 512 | 40.9k evals/s, GPU 100% busy (Phase 3 net: 51–54k); details in FEASIBILITY §2 |
+| 2026-12-04 | Pre-Phase-4 checkpoints (`tiny-v1`, first `small-v1`) | refused (`arch_version` 1); restart under a new `run.name` |
 
 ### You will learn
 How RL training really behaves (plateaus, collapses, recoveries), experiment discipline, and
@@ -409,8 +458,8 @@ weak at very low nodes) · intended use (study, play, research; not for cheating
 
 | When | Decision | Rule |
 |---|---|---|
-| Phase 3 end | Design A → B? | B only if GPU < 70% busy *and* > 15% of time in Python glue |
-| Phase 3 end | Which model size for Phase 4? | `small` if ≥ 1,500 games/h; otherwise `tiny` + ResNet comparison |
+| Phase 3 end | Design A → B? | B only if GPU < 70% busy *and* > 15% of time in Python glue. **Decided: stay with A** (GPU 99–100% busy with `small`) |
+| Phase 3 end | Which model size for Phase 4? | `small` if ≥ 1,500 games/h; otherwise `tiny` + ResNet comparison. **Decided: `small`** (~11–17k games/h) |
 | Phase 4.3 | Transformer vs ResNet | Bake-off rule above |
 | Phase 4 run | Gate vs latest | 3 consecutive rejections not supported by the ladder → latest |
 | Phase 4 run | LR drop | Ladder flat for ~20 generations → LR × 0.3 |

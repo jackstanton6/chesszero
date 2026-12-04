@@ -13,9 +13,11 @@ name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
+cozy-chess.workspace = true
 cz-chess.workspace = true
 cz-mcts.workspace = true
 cz-selfplay.workspace = true
 cz-engine.workspace = true
 pyo3.workspace = true
 numpy.workspace = true
+rand.workspace = true

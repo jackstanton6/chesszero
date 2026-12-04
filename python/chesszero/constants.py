@@ -16,3 +16,10 @@ POLICY_MAP_VERSION = 1
 
 DATA_FORMAT_VERSION = 1
 """Version of the .npz training-chunk schema (chesszero.data.format)."""
+
+ARCH_VERSION = 2
+"""Version of the network layout written to checkpoint ``config.json`` (Python only;
+the Rust core never sees weights). Bump it when a change makes older checkpoints load
+wrongly or not at all: renamed or re-ordered parameters, or new layers whose ``ModelCfg``
+switch defaults to on. Version 2 = Phase 4 (RMSNorm/QK-norm/SwiGLU/relative bias/input
+MLP, ``policy_head.*``, value-head SiLU); checkpoints without the key are version 1."""

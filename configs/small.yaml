@@ -1,6 +1,6 @@
-# Small transformer (~5.7 M params): the recommended v1 "real run" (Phase 4).
+# Small transformer (~11.1 M params: 7.5 M trunk + 3.6 M smolgen): recommended v1 "real run" (Phase 4).
 run:
-  name: small-v1
+  name: small-v2   # small-v1 used the pre-Phase-4 network (arch_version 1)
 
 model:
   arch: transformer
@@ -8,18 +8,44 @@ model:
   n_layers: 10
   n_heads: 8
   ffn_dim: 512
+  rel_pos_bias: true
+  smolgen: true
+  smolgen_hidden: 128     # see docs/FEASIBILITY.md, "Phase 4 network"
+  smolgen_gen_size: 64
+  qk_norm: true
+  swiglu: true
+  rms_norm: true
+  input_mlp: true
+  policy_head_dim: 128
   value_hidden: 128
-  moves_left_head: false   # optional experiment later
+  moves_left_head: true
+  aux_root_wdl_head: true
+
+search:
+  dynamic_fpu: true
+  dynamic_dirichlet_alpha: true
+  forced_playout_k: 2.0
+  policy_target_pruning: true
 
 selfplay:
-  concurrent_games: 512
+  # Measured (Phase 4 net, 128x64 smolgen): batch 512 (concurrent_games = 1024) is 100% GPU
+  # busy at ~41k evals/s (Phase 3 net: 52-54k); fresher games than 2048 at no throughput cost.
+  concurrent_games: 1024
   sims_full: 400
-  sims_fast: 80
+  sims_fast: 64
   p_full: 0.25
+  temperature: 1.0
+  temperature_end: 0.25
   temperature_plies: 30
+  temperature_q_cutoff: 0.15
   random_opening_plies: 4
   max_plies: 450
   games_per_generation: 5000
+  # Fast early ramp: update random weights quickly before switching to full budget.
+  early_generations: 5
+  early_games_per_generation: 1500
+  early_sims_full: 200
+  early_sims_fast: 40
   resign:
     enabled_from_generation: 10
     threshold: -0.9
@@ -28,15 +54,27 @@ selfplay:
 train:
   batch_size: 1024
   lr: 0.0005          # transformers usually want a lower LR than ResNets
-  warmup_steps: 1000
+  adam_beta2: 0.98
+  warmup_steps: 2000
+  ema_decay: 0.995
   target_sample_reuse: 4.0
+  value_q_mix: 0.25
+  value_q_mix_from_generation: 10
+  aux_root_wdl_weight: 0.25
   precision: bf16
+  compile: true
+  prefetch: true
+  eval_holdout: true
 
 gating:
+  # Gate strictly for the first 10 generations (plumbing sanity), then switch to latest
+  # (45% regression floor) so +10-20 Elo improvements are not rejected by a +35 Elo bar.
   mode: gate
-  games: 400
+  latest_from_generation: 10
+  games: 200
   threshold: 0.55
   sims: 400
+  round_games: 100
 
 ladder:
   every_n_generations: 5

@@ -1,5 +1,5 @@
-# ResNet fallback, 10 blocks x 128 filters (~5-7 M params): the control arm of the
-# Phase 4 transformer-vs-ResNet bake-off, and the switch target if the transformer stalls.
+# SE-ResNet fallback, 10 blocks x 128 filters + attention policy head (~3.4 M params):
+# control arm of the Phase 4 transformer-vs-ResNet bake-off.
 run:
   name: resnet-v1
 
@@ -7,20 +7,51 @@ model:
   arch: resnet
   resnet_blocks: 10
   resnet_filters: 128
+  resnet_se_channels: 32
+  policy_head_dim: 128
   value_hidden: 128
+  moves_left_head: true
+  aux_root_wdl_head: true
+
+search:
+  dynamic_fpu: true
+  dynamic_dirichlet_alpha: true
+  forced_playout_k: 2.0
+  policy_target_pruning: true
 
 selfplay:
-  concurrent_games: 512
+  concurrent_games: 1024
   sims_full: 400
-  sims_fast: 80
+  sims_fast: 64
   p_full: 0.25
+  temperature: 1.0
+  temperature_end: 0.25
+  temperature_plies: 30
+  temperature_q_cutoff: 0.15
   games_per_generation: 5000
+  early_generations: 5
+  early_games_per_generation: 1500
+  early_sims_full: 200
+  early_sims_fast: 40
 
 train:
   batch_size: 1024
   lr: 0.001
+  adam_beta2: 0.98
+  warmup_steps: 1000
   weight_decay: 0.0001   # BatchNorm nets: keep decoupled decay small
+  ema_decay: 0.995
+  value_q_mix: 0.25
+  value_q_mix_from_generation: 10
+  aux_root_wdl_weight: 0.25
+  precision: bf16
+  compile: true
+  prefetch: true
+  eval_holdout: true
 
 gating:
-  games: 400
+  mode: gate
+  latest_from_generation: 10
+  games: 200
   sims: 400
+  round_games: 100

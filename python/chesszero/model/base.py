@@ -24,6 +24,7 @@ class NetOutput:
     policy: torch.Tensor
     wdl: torch.Tensor
     moves_left: torch.Tensor | None = None
+    aux_root_wdl: torch.Tensor | None = None
 
 
 class ChessNet(nn.Module):

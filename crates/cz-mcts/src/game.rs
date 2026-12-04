@@ -57,6 +57,17 @@ pub trait Game: Clone + Send {
     /// `Some(result)` if the game is over, from the side-to-move's point of view
     /// (e.g. checkmated side to move -> `Wdl::LOSS`).
     fn terminal(&self) -> Option<Wdl>;
+
+    /// Does playing `mv` win the game on the spot (chess: deliver checkmate)?
+    ///
+    /// The search calls this for every move of a node it expands and treats such moves
+    /// as proven wins: always selected, always played (see `Search::choose_move`).
+    /// Without it, a mating move with a low prior may never be visited in a small
+    /// search, and even when visited late it can lose the "most visits" vote. Return
+    /// `false` if you cannot tell cheaply; that only disables the shortcut.
+    fn is_winning_move(&self, _mv: Self::Move) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
