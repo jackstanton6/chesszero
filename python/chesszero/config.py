@@ -38,12 +38,23 @@ class ModelCfg:
     n_layers: int = 10
     n_heads: int = 8
     ffn_dim: int = 512
-    # ResNet fallback
+    rel_pos_bias: bool = True  # learned 2D (d_rank, d_file) attention bias
+    smolgen: bool = False  # Leela-style dynamic position-dependent attention bias
+    smolgen_compress: int = 32
+    smolgen_hidden: int = 256
+    qk_norm: bool = True  # RMSNorm on Q and K per head (prevents attention logit spikes)
+    swiglu: bool = True  # SwiGLU FFN instead of GELU FFN
+    rms_norm: bool = True  # RMSNorm instead of LayerNorm
+    input_mlp: bool = True  # nonlinear piece-square interaction before layer 1
+    policy_head_dim: int = 128  # Q/K dim for attention policy head (capped at d_model)
+    # ResNet fallback (SE-ResNet with attention policy head)
     resnet_blocks: int = 10
     resnet_filters: int = 128
+    resnet_se_channels: int = 32
     # Heads
     value_hidden: int = 128
     moves_left_head: bool = False
+    aux_root_wdl_head: bool = False  # training-only auxiliary head predicting root_wdl
 
 
 @dataclass
@@ -57,11 +68,15 @@ class SearchCfg:
     # 26/48 games into threefold repetition; with 0, 14/48 (33 checkmates). See
     # cz_mcts::SearchConfig::root_fpu_reduction for why.
     root_fpu_reduction: float = 0.0
+    dynamic_fpu: bool = True  # scale FPU reduction by sqrt(visited policy mass)
     # Matches only: cap on leaves per search per batch when few games remain (virtual
     # loss keeps them apart). Self-play always uses one leaf per game.
     max_leaves_per_tree: int = 8
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
+    dynamic_dirichlet_alpha: bool = False  # scale alpha as (10.83 / n_legal).clamp(0.15, 1.0)
+    forced_playout_k: float = 0.0  # KataGo forced playouts at noisy root (2.0 recommended)
+    policy_target_pruning: bool = False  # subtract forced playouts from policy target
 
 
 @dataclass
@@ -70,6 +85,8 @@ class ResignCfg:
     threshold: float = -0.9  # resign if root W - L < threshold twice in a row
     disabled_fraction: float = 0.1  # play these games out to measure false positives
     max_false_positive_rate: float = 0.05  # move threshold towards -1 if exceeded
+    relax_false_positive_rate: float = 0.01  # gently relax back toward config if below this
+    relax_min_checks: int = 100
 
 
 @dataclass
@@ -83,15 +100,25 @@ class SelfPlayCfg:
     sims_fast: int = 80
     p_full: float = 0.25
     temperature: float = 1.0
+    temperature_end: float = 1.0  # decays linearly from temperature -> temperature_end
     temperature_plies: int = 30
+    temperature_q_cutoff: float = 0.0  # filter blunders (Q < max_Q - cutoff) from ply 6+
     random_opening_plies: int = 4
     max_plies: int = 450
     policy_softmax_temp: float = 1.0
     tree_reuse: bool = True  # keep the chosen move's subtree (see cz_selfplay config)
     games_per_generation: int = 5000
+    # Optional fast early-generation ramp (for gens < early_generations): smaller
+    # generations and search budgets update random weights much faster at start of run.
+    early_generations: int = 0
+    early_games_per_generation: int = 0
+    early_sims_full: int = 0
+    early_sims_fast: int = 0
     # torch.compile the bf16 inference copy (needs Triton; falls back to eager with a
     # warning). ~25% faster self-play and matches with the tiny net.
     compile_inference: bool = True
+    # Optional dynamic FP8 inference on Blackwell (requires torchao; falls back to bf16).
+    fp8_inference: bool = False
     resign: ResignCfg = field(default_factory=ResignCfg)
 
 
@@ -111,26 +138,34 @@ class TrainCfg:
     batch_size: int = 1024
     optimizer: str = "adamw"
     lr: float = 1e-3
+    adam_beta2: float = 0.98  # adapts faster to non-stationary RL targets than 0.999
     warmup_steps: int = 500
     weight_decay: float = 0.01
     grad_clip: float = 1.0
+    ema_decay: float = 0.0  # >0 keeps an EMA copy of weights for self-play/eval (e.g. 0.995)
     target_sample_reuse: float = 4.0  # avg times each new sample is trained on
     value_loss_weight: float = 1.0
     moves_left_loss_weight: float = 0.1
+    aux_root_wdl_weight: float = 0.25  # weight of training-only auxiliary root_wdl head
     value_q_mix: float = 0.0  # 0 = pure game result; 0.25 mixes in root search Q
+    value_q_mix_from_generation: int = 0  # apply value_q_mix starting from this generation
     precision: str = "bf16"  # "bf16" | "fp16" | "fp32"
-    compile: bool = False  # torch.compile: measure before enabling (see FEASIBILITY.md)
+    compile: bool = False  # torch.compile the training model (requires Triton)
+    prefetch: bool = True  # background CPU batch prefetch into pinned tensors
+    eval_holdout: bool = True  # log pre-train held-out metrics on new chunks before training
     window: WindowCfg = field(default_factory=WindowCfg)
 
 
 @dataclass
 class GatingCfg:
     mode: str = "gate"  # "gate": promote only if score >= threshold; "latest": always promote
+    latest_from_generation: int | None = None  # auto-switch to "latest" from this gen onward
     games: int = 400
     threshold: float = 0.55
     sims: int = 400
     regression_floor: float = 0.45  # in "latest" mode, still reject a net scoring below this
     opening_plies: int = 8  # exact random plies before each pair of match games
+    root_fpu_reduction: float | None = None  # None -> use search.fpu_reduction in matches
     # Play the match in rounds of this many games and stop early once the 99% confidence
     # interval is clearly above or below the bar (eval.gating.decide_early). 0 = always
     # play all `games` in one go. Must be a multiple of 4.

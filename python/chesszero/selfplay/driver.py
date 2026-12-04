@@ -53,16 +53,19 @@ GAMES_PER_CHUNK = 64
 """Games per ``.npz`` chunk (and per PGN file)."""
 
 
-def manager_settings(cfg: Config) -> dict[str, Any]:
+def manager_settings(cfg: Config, generation: int | None = None) -> dict[str, Any]:
     """Every ``SelfPlayManager`` keyword from the config (self-play + search sections)."""
     sp, s = cfg.selfplay, cfg.search
+    sims_full, sims_fast = effective_sims(cfg, generation)
     return {
         "concurrent_games": sp.concurrent_games,
-        "sims_full": sp.sims_full,
-        "sims_fast": sp.sims_fast,
+        "sims_full": sims_full,
+        "sims_fast": sims_fast,
         "p_full": sp.p_full,
         "temperature": sp.temperature,
+        "temperature_end": sp.temperature_end,
         "temperature_plies": sp.temperature_plies,
+        "temperature_q_cutoff": sp.temperature_q_cutoff,
         "random_opening_plies": sp.random_opening_plies,
         "max_plies": sp.max_plies,
         "policy_softmax_temp": sp.policy_softmax_temp,
@@ -74,9 +77,31 @@ def manager_settings(cfg: Config) -> dict[str, Any]:
         "cpuct_base": s.cpuct_base,
         "fpu_reduction": s.fpu_reduction,
         "root_fpu_reduction": s.root_fpu_reduction,
+        "dynamic_fpu": s.dynamic_fpu,
         "dirichlet_alpha": s.dirichlet_alpha,
         "dirichlet_epsilon": s.dirichlet_epsilon,
+        "dynamic_dirichlet_alpha": s.dynamic_dirichlet_alpha,
+        "forced_playout_k": s.forced_playout_k,
+        "policy_target_pruning": s.policy_target_pruning,
     }
+
+
+def effective_sims(cfg: Config, generation: int | None) -> tuple[int, int]:
+    """Return ``(sims_full, sims_fast)`` honoring optional early-generation ramp."""
+    sp = cfg.selfplay
+    if generation is not None and generation < sp.early_generations:
+        sf = sp.early_sims_full or sp.sims_full
+        sfast = sp.early_sims_fast or sp.sims_fast
+        return sf, sfast
+    return sp.sims_full, sp.sims_fast
+
+
+def effective_games_per_generation(cfg: Config, generation: int) -> int:
+    """Return ``games_per_generation`` honoring optional early-generation ramp."""
+    sp = cfg.selfplay
+    if generation < sp.early_generations and sp.early_games_per_generation > 0:
+        return sp.early_games_per_generation
+    return sp.games_per_generation
 
 
 def selfplay_seed(cfg: Config, generation: int, games_done: int) -> int:
@@ -301,8 +326,10 @@ class SelfPlaySession:
     simulations, concurrency...), :meth:`compatible` says so and a new one is built.
     """
 
-    def __init__(self, cfg: Config, model: ChessNet, seed: int) -> None:
-        self.key = self._key(cfg)
+    def __init__(
+        self, cfg: Config, model: ChessNet, seed: int, generation: int | None = None
+    ) -> None:
+        self.key = self._key(cfg, generation)
         device = torch.device(cfg.run.device)
         per_manager = max(1, math.ceil(cfg.selfplay.concurrent_games / PIPELINE_DEPTH))
         self.net = InferenceNet(
@@ -311,8 +338,9 @@ class SelfPlaySession:
             inference_dtype(cfg, device),
             max_batch=per_manager,
             compile=cfg.selfplay.compile_inference,
+            fp8=cfg.selfplay.fp8_inference,
         )
-        settings = manager_settings(cfg)
+        settings = manager_settings(cfg, generation)
         settings["concurrent_games"] = per_manager
         self.managers = [
             _core.SelfPlayManager((seed + 7919 * j) % 2**63, **settings)
@@ -321,20 +349,21 @@ class SelfPlaySession:
         self.carry: list[dict[str, Any]] = []
 
     @staticmethod
-    def _key(cfg: Config) -> tuple:
-        settings = manager_settings(cfg)
+    def _key(cfg: Config, generation: int | None = None) -> tuple:
+        settings = manager_settings(cfg, generation)
         for k in ("resign_enabled", "resign_threshold"):  # changed per generation instead
             settings.pop(k)
         return (
             repr(dataclasses.asdict(cfg.model)),
             repr(sorted(settings.items())),
             cfg.selfplay.compile_inference,
+            cfg.selfplay.fp8_inference,
             cfg.run.device,
             cfg.train.precision,
         )
 
-    def compatible(self, cfg: Config) -> bool:
-        return self._key(cfg) == self.key
+    def compatible(self, cfg: Config, generation: int | None = None) -> bool:
+        return self._key(cfg, generation) == self.key
 
 
 def run_selfplay_generation(
@@ -362,13 +391,13 @@ def run_selfplay_generation(
     """
     gen_dir = Path(out_dir) / f"gen_{generation:05d}"
     done, next_index = count_written_games(gen_dir) if gen_dir.exists() else (0, 0)
-    target = cfg.selfplay.games_per_generation
+    target = effective_games_per_generation(cfg, generation)
     stats = SelfPlayStats()
     if done >= target:
         return stats
 
-    if session is None or not session.compatible(cfg):
-        session = SelfPlaySession(cfg, model, selfplay_seed(cfg, generation, done))
+    if session is None or not session.compatible(cfg, generation):
+        session = SelfPlaySession(cfg, model, selfplay_seed(cfg, generation, done), generation)
     else:
         session.net.load_weights(model)
     resign_on = generation >= cfg.selfplay.resign.enabled_from_generation
@@ -376,7 +405,8 @@ def run_selfplay_generation(
     for mgr in session.managers:
         mgr.set_resign(resign_on, threshold)
 
-    sims = f"{cfg.selfplay.sims_full}/{cfg.selfplay.sims_fast}"
+    sf, sfast = effective_sims(cfg, generation)
+    sims = f"{sf}/{sfast}"
     writer = ChunkWriter(gen_dir, generation, next_index, sims)
     start = last_report = time.perf_counter()
     last_games = 0

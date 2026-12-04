@@ -10,22 +10,11 @@ State lives in ``runs/<run>/state.json``::
   G + 1. A crash restarts this stage from checkpoint G.
 - **gate**: G + 1 plays B. If it is promoted (``eval.gating.should_promote``), it becomes
   the best net. Then G += 1 and the next generation starts with self-play.
-
-Every stage writes its outputs atomically *before* ``state.json`` moves on, so killing the
-process at any moment (Ctrl-C, a crash, a Windows-update reboot) loses at most the
-current stage's work. ``PAUSE`` in the run directory stops the loop at the next safe
-point (between stages, or between self-play batches); delete it and run again to go on.
-
-What an RL run must keep, and why (this is the whole "state"): the newest weights and
-optimiser state (to keep training), the best weights (to keep generating data), the
-replay data on disk (the window), and the counters that size the window and the LR
-warm-up (``samples_total``, ``train_steps_total`` in each checkpoint's meta.json).
 """
 
 from __future__ import annotations
 
 import dataclasses
-import functools
 import time
 from pathlib import Path
 from typing import Any
@@ -35,8 +24,9 @@ import yaml
 
 from chesszero.config import Config
 from chesszero.eval.elo import chained_elo, elo_diff
-from chesszero.eval.gating import decide_early, should_promote
+from chesszero.eval.gating import decide_early, effective_gating_cfg, should_promote
 from chesszero.eval.match import MatchResult, play_match
+from chesszero.inference import PIPELINE_DEPTH, InferenceNet
 from chesszero.metrics import MetricLogger, make_logger
 from chesszero.model import build_model
 from chesszero.selfplay.driver import SelfPlayStats, inference_dtype, run_selfplay_generation
@@ -55,25 +45,53 @@ MIN_RESIGN_CHECKS = 20
 
 
 def adjust_resign_threshold(
-    threshold: float, checks: int, false_positives: int, max_rate: float
+    threshold: float,
+    checks: int,
+    false_positives: int,
+    max_rate: float,
+    *,
+    target_threshold: float | None = None,
+    relax_rate: float = 0.0,
+    relax_min_checks: int = 100,
 ) -> float:
-    """Move the resign threshold halfway towards -1 if resigning would have been wrong in
-    more than ``max_rate`` of the checked games (the resign-disabled games in which it
-    would have triggered). Halving the distance (-0.9 -> -0.95 -> -0.975) never reaches
-    -1, which would switch resignation off silently. Never moves the other way: a
-    threshold that is too strict only costs time; one that is too loose corrupts data.
+    """Adapt the resign threshold based on false-positive checks.
+
+    - If FP rate exceeds ``max_rate`` (with at least ``MIN_RESIGN_CHECKS`` checks), move
+      halfway towards -1 (-0.9 -> -0.95 -> -0.975).
+    - If ``target_threshold`` is given and FP rate is below ``relax_rate`` over at least
+      ``relax_min_checks`` checks while ``threshold < target_threshold``, gently step 25%
+      back toward ``target_threshold`` so an early strict threshold does not handicap the
+      whole run once the value head matures.
     """
-    if checks < MIN_RESIGN_CHECKS or false_positives / checks <= max_rate:
-        return threshold
-    return -1.0 + (threshold + 1.0) / 2.0
+    if checks >= MIN_RESIGN_CHECKS and false_positives / checks > max_rate:
+        return -1.0 + (threshold + 1.0) / 2.0
+    if (
+        target_threshold is not None
+        and relax_rate > 0.0
+        and checks >= relax_min_checks
+        and threshold < target_threshold
+        and false_positives / checks <= relax_rate
+    ):
+        return min(target_threshold, threshold + 0.25 * (target_threshold - threshold))
+    return threshold
 
 
 def run_dir_for(cfg: Config) -> Path:
     return Path(cfg.run.out_dir) / cfg.run.name
 
 
-def search_settings(cfg: Config) -> dict[str, Any]:
-    return dataclasses.asdict(cfg.search)
+def search_settings(cfg: Config, *, for_match: bool = False) -> dict[str, Any]:
+    s = dataclasses.asdict(cfg.search)
+    if for_match:
+        s["root_fpu_reduction"] = (
+            cfg.search.fpu_reduction
+            if cfg.gating.root_fpu_reduction is None
+            else cfg.gating.root_fpu_reduction
+        )
+        s["dirichlet_epsilon"] = 0.0
+        s["forced_playout_k"] = 0.0
+        s["policy_target_pruning"] = False
+    return s
 
 
 def ensure_initialised(cfg: Config, run_dir: Path) -> dict[str, Any]:
@@ -95,47 +113,120 @@ def _pause_requested(run_dir: Path) -> bool:
     return (run_dir / "PAUSE").exists()
 
 
+def _gating_nets(
+    cfg: Config,
+    model_a: Any,
+    model_b: Any,
+    cache: dict[str, Any] | None,
+) -> tuple[InferenceNet, InferenceNet] | None:
+    """Return cached compiled ``(net_a, net_b)`` for gating, building once per process."""
+    if cache is None:
+        return None
+    step = 2 * PIPELINE_DEPTH
+    games = -(-cfg.gating.games // step) * step
+    round_size = (
+        games
+        if cfg.gating.round_games <= 0
+        else -(-min(cfg.gating.round_games, games) // step) * step
+    )
+    in_flight = -(-cfg.selfplay.concurrent_games // PIPELINE_DEPTH)
+    max_batch = in_flight + min(in_flight, round_size // PIPELINE_DEPTH)
+    key = (
+        repr(dataclasses.asdict(cfg.model)),
+        cfg.run.device,
+        cfg.train.precision,
+        cfg.selfplay.compile_inference,
+        cfg.selfplay.fp8_inference,
+        max_batch,
+    )
+    entry = cache.get("gating_nets")
+    if entry is None or entry[0] != key:
+        device = torch.device(cfg.run.device)
+        dtype = inference_dtype(cfg, device)
+        net_a = InferenceNet(
+            model_a,
+            device,
+            dtype,
+            max_batch=max_batch,
+            compile=cfg.selfplay.compile_inference,
+            fp8=cfg.selfplay.fp8_inference,
+        )
+        net_b = InferenceNet(
+            model_b,
+            device,
+            dtype,
+            max_batch=max_batch,
+            compile=cfg.selfplay.compile_inference,
+            fp8=cfg.selfplay.fp8_inference,
+        )
+        cache["gating_nets"] = (key, (net_a, net_b))
+        return net_a, net_b
+    return entry[1]
+
+
 def run_gating(
-    cfg: Config, run_dir: Path, candidate: int, best: int
+    cfg: Config,
+    run_dir: Path,
+    candidate: int,
+    best: int,
+    cache: dict[str, Any] | None = None,
 ) -> tuple[bool, MatchResult | None]:
     """Candidate vs best. ``gating.games == 0`` promotes without playing."""
     if cfg.gating.games <= 0:
         return True, None
+    gcfg = effective_gating_cfg(cfg.gating, candidate)
     device = torch.device(cfg.run.device)
     a = load_checkpoint(run_dir, candidate, device=device).model
     b = load_checkpoint(run_dir, best, device=device).model
+    nets = _gating_nets(cfg, a, b, cache)
+
+    def _decide(res: MatchResult) -> bool | None:
+        return decide_early(gcfg, res.wins, res.draws, res.losses, stderr=res.stderr)
+
     result = play_match(
         a,
         b,
-        games=cfg.gating.games,
-        sims=cfg.gating.sims,
+        games=gcfg.games,
+        sims=gcfg.sims,
         seed=cfg.run.seed * 31 + candidate,
         device=device,
         dtype=inference_dtype(cfg, device),
         compile=cfg.selfplay.compile_inference,
-        opening_plies=cfg.gating.opening_plies,
+        fp8=cfg.selfplay.fp8_inference,
+        opening_plies=gcfg.opening_plies,
         max_plies=cfg.selfplay.max_plies,
         concurrency=cfg.selfplay.concurrent_games,
-        search=search_settings(cfg),
+        search=search_settings(cfg, for_match=True),
         pgn_path=run_dir / "gating" / f"gen_{candidate:05d}.pgn",
         name_a=f"gen {candidate}",
         name_b=f"gen {best}",
-        round_games=cfg.gating.round_games,
-        decide=functools.partial(decide_early, cfg.gating),
+        round_games=gcfg.round_games,
+        decide_result=_decide,
+        nets=nets,
     )
     if result.decided_early is not None:
         return result.decided_early, result
-    promoted = should_promote(cfg.gating, result.wins, result.draws, result.losses)
+    promoted = should_promote(gcfg, result.wins, result.draws, result.losses)
     return promoted, result
 
 
 def _log_selfplay(logger: MetricLogger, stats: SelfPlayStats, generation: int) -> None:
     g = max(stats.games, 1)
-    white_score = (stats.results["1-0"] + 0.5 * stats.results["1/2-1/2"]) / g
+    draws = stats.results["1/2-1/2"]
+    white_score = (stats.results["1-0"] + 0.5 * draws) / g
     logger.scalar("selfplay/games", stats.games, generation)
     logger.scalar("selfplay/avg_plies", stats.plies / g, generation)
-    logger.scalar("selfplay/draw_rate", stats.results["1/2-1/2"] / g, generation)
+    logger.scalar("selfplay/draw_rate", draws / g, generation)
+    logger.scalar("selfplay/decisive_rate", (g - draws) / g, generation)
+    logger.scalar("selfplay/resign_rate", stats.terminations.get("resign", 0) / g, generation)
     logger.scalar("selfplay/white_score", white_score, generation)
+    logger.scalar(
+        "selfplay/evals_per_sec",
+        stats.positions_evaluated / max(stats.seconds, 1e-9),
+        generation,
+    )
+    if stats.searches:
+        logger.scalar("selfplay/sims_per_move", stats.fresh_sims / stats.searches, generation)
     logger.scalar(
         "selfplay/games_per_hour", 3600 * stats.games / max(stats.seconds, 1e-9), generation
     )
@@ -152,7 +243,8 @@ def run_stage(
 ) -> tuple[dict[str, Any], bool]:
     """Run the stage ``state`` points at; return ``(new_state, stopped_early)``.
 
-    ``cache`` carries the replay buffer between generations within one process.
+    ``cache`` carries the self-play session, gating inference copies, and replay buffer
+    between generations within one process.
     """
     cache = {} if cache is None else cache
     gen, best, stage = state["generation"], state["best_generation"], state["stage"]
@@ -169,8 +261,6 @@ def run_stage(
         ckpt = load_checkpoint(run_dir, best, device=device)
         model = ckpt.model
         threshold = state.get("resign_threshold", cfg.selfplay.resign.threshold)
-        # Games before this generation (newest checkpoint's count) give a monotonic
-        # x-axis for live progress across generations and restarts.
         newest = load_metas(run_dir).get(gen, {})
         games_before = int(newest.get("games_total", 0))
 
@@ -182,8 +272,6 @@ def run_stage(
             logger.scalar(
                 "live/evals_per_second", stats.positions_evaluated / max(stats.seconds, 1e-9), step
             )
-            # Over the last progress interval: the current rate, not the average since
-            # the generation began (which starts near zero while no game has finished).
             logger.scalar("live/games_per_hour", stats.recent_games_per_hour, step)
             logger.scalar("live/avg_plies", stats.plies / g, step)
             logger.scalar("live/draw_rate", stats.results["1/2-1/2"] / g, step)
@@ -198,7 +286,7 @@ def run_stage(
             on_progress=live,
             session=cache.get("selfplay"),
         )
-        cache["selfplay"] = stats.session  # keeps games in progress for the next generation
+        cache["selfplay"] = stats.session
         if stats.stopped:
             return state, True
         new_threshold = adjust_resign_threshold(
@@ -206,9 +294,13 @@ def run_stage(
             stats.resign_checks,
             stats.resign_false_positives,
             cfg.selfplay.resign.max_false_positive_rate,
+            target_threshold=cfg.selfplay.resign.threshold,
+            relax_rate=cfg.selfplay.resign.relax_false_positive_rate,
+            relax_min_checks=cfg.selfplay.resign.relax_min_checks,
         )
         if stats.resign_checks:
             rate = stats.resign_false_positive_rate
+            assert rate is not None
             logger.scalar("selfplay/resign_false_positive_rate", rate, gen)
             print(
                 f"[gen {gen}] resign check: {stats.resign_false_positives}/"
@@ -232,27 +324,38 @@ def run_stage(
         result = train_generation(cfg, run_dir, gen, buffer=cache.get("buffer"), logger=logger)
         cache["buffer"] = result.buffer
         m = result.metrics
+        val_str = ""
+        if result.val_metrics:
+            vm = result.val_metrics
+            val_str = f" | val kl {vm['policy_kl']:.3f}, v {vm['value_loss']:.3f}"
         print(
             f"[gen {gen}] trained -> gen {gen + 1}: {result.steps} steps on "
             f"{result.window_samples} samples ({result.new_samples} new); "
             f"policy {m['policy_loss']:.3f} (kl {m['policy_kl']:.3f}), "
-            f"value {m['value_loss']:.3f}, entropy {m['policy_entropy']:.2f} {took()}",
+            f"value {m['value_loss']:.3f}, entropy {m['policy_entropy']:.2f}{val_str} {took()}",
             flush=True,
         )
         state = {**state, "stage": "gate"}
 
     elif stage == "gate":
         candidate = gen + 1
-        promoted, match = run_gating(cfg, run_dir, candidate, best)
-        gating: dict[str, Any] = {"opponent": best, "promoted": promoted}
+        promoted, match = run_gating(cfg, run_dir, candidate, best, cache=cache)
+        gcfg = effective_gating_cfg(cfg.gating, candidate)
+        gating: dict[str, Any] = {"opponent": best, "mode": gcfg.mode, "promoted": promoted}
         if match is not None:
-            gating |= {"w": match.wins, "d": match.draws, "l": match.losses, "score": match.score}
+            gating |= {
+                "w": match.wins,
+                "d": match.draws,
+                "l": match.losses,
+                "score": match.score,
+                "pentanomial": list(match.pentanomial),
+            }
             if match.decided_early is not None:
                 gating["stopped_early_after"] = match.games
             logger.scalar("gating/score", match.score, candidate)
             logger.scalar("gating/elo", elo_diff(match.score), candidate)
             print(
-                f"[gen {gen}] gating gen {candidate} vs gen {best}: "
+                f"[gen {gen}] gating ({gcfg.mode}) gen {candidate} vs gen {best}: "
                 f"+{match.wins} ={match.draws} -{match.losses} "
                 f"({100 * match.score:.1f}%, {elo_diff(match.score):+.0f} Elo) -> "
                 f"{'promoted' if promoted else 'rejected'} {took()}",
@@ -260,7 +363,6 @@ def run_stage(
             )
         logger.scalar("gating/promoted", float(promoted), candidate)
         update_meta(run_dir, candidate, gating=gating)
-        # Running Elo vs gen 0 by chaining gating results (inflated; see chained_elo).
         ratings = chained_elo(load_metas(run_dir))
         new_best = candidate if promoted else best
         if candidate in ratings:

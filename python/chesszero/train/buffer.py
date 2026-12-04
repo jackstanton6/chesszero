@@ -9,19 +9,19 @@ Wu 2019, appendix)::
 
     window(N) = c * (1 + beta * ((N / c) ** alpha - 1) / alpha)
 
-clamped to [min_samples, max_samples] (and never more than N). Early on the window is
-small (the data changes fast); later it grows so the net sees more diverse positions.
-
-Memory: at ~250 bytes/sample, a 2 M-sample window is ~0.5 GB of RAM, so the whole
-window lives in memory as numpy arrays; no DataLoader workers needed (good on Windows).
-Eviction works on whole chunks, so the window can exceed its target by up to one chunk.
+clamped to [min_samples, max_samples] (and never more than N). Held in RAM as compact
+numpy arrays (``policy_index`` kept as ``uint16`` to cut index RAM 4x). :class:`BatchPrefetcher`
+overlaps CPU ragged-gather and memory pinning with GPU compute on a background thread.
 """
 
 from __future__ import annotations
 
 import math
+import queue
+import threading
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -114,7 +114,8 @@ class ReplayBuffer:
                 "pieces": np.concatenate([c.pieces for c in chunks]),
                 "meta": np.concatenate([c.meta for c in chunks]),
                 "offsets": np.concatenate(offsets),
-                "index": np.concatenate([c.policy_index for c in chunks]).astype(np.int64),
+                # Keep index as uint16 (4x smaller than int64 -> better CPU cache locality).
+                "index": np.concatenate([c.policy_index for c in chunks]),
                 "prob": np.concatenate([c.policy_prob for c in chunks]).astype(np.float32),
                 "result": np.concatenate([c.result for c in chunks]),
                 "root_wdl": np.concatenate([c.root_wdl for c in chunks]).astype(np.float32),
@@ -125,10 +126,9 @@ class ReplayBuffer:
     def sample_batch(self, batch_size: int) -> dict[str, np.ndarray]:
         """Uniformly sample a batch (with replacement).
 
-        Returns ``pieces`` (B, 12) int64 and ``meta`` (B, 4) uint8 (the compact position;
-        expand with ``unpack_planes_torch`` on the GPU), ``policy`` (B, 1858) f32 search
-        probabilities, ``legal_mask`` (B, 1858) bool, ``wdl`` (B, 3) f32 targets and
-        ``plies_left`` (B,) f32.
+        Returns ``pieces`` (B, 12) int64 and ``meta`` (B, 4) uint8, ``policy`` (B, 1858)
+        f32 search probabilities, ``legal_mask`` (B, 1858) bool, ``wdl`` (B, 3) f32 value
+        targets, ``root_wdl`` (B, 3) f32 search root values, and ``plies_left`` (B,) f32.
         """
         if len(self) == 0:
             raise ValueError("replay buffer is empty")
@@ -139,8 +139,7 @@ class ReplayBuffer:
         f = self._flatten()
         batch_size = len(idx)
 
-        # Ragged gather of each sample's policy entries without a Python loop:
-        # entry j of the flattened selection belongs to row rows[j] and lives at pos[j].
+        # Ragged gather of each sample's policy entries without a Python loop.
         starts = f["offsets"][idx]
         lens = f["offsets"][idx + 1] - starts
         rows = np.repeat(np.arange(batch_size), lens)
@@ -148,13 +147,15 @@ class ReplayBuffer:
         pos = np.repeat(starts, lens) + (np.arange(lens.sum()) - first_of_row)
         policy = np.zeros((batch_size, POLICY_SIZE), dtype=np.float32)
         legal = np.zeros((batch_size, POLICY_SIZE), dtype=bool)
-        policy[rows, f["index"][pos]] = f["prob"][pos]
-        legal[rows, f["index"][pos]] = True
+        cols = f["index"][pos].astype(np.intp, copy=False)
+        policy[rows, cols] = f["prob"][pos]
+        legal[rows, cols] = True
         policy /= policy.sum(axis=1, keepdims=True)  # undo float16 rounding
 
         # Game result z as a one-hot W/D/L from the side to move: +1 -> W, 0 -> D, -1 -> L.
         z = np.eye(3, dtype=np.float32)[1 - f["result"][idx].astype(np.int64)]
-        wdl = (1 - self.value_q_mix) * z + self.value_q_mix * f["root_wdl"][idx]
+        root_wdl = f["root_wdl"][idx]
+        wdl = (1 - self.value_q_mix) * z + self.value_q_mix * root_wdl
 
         return {
             "pieces": f["pieces"][idx].view(np.int64),
@@ -162,5 +163,73 @@ class ReplayBuffer:
             "policy": policy,
             "legal_mask": legal,
             "wdl": wdl,
+            "root_wdl": root_wdl,
             "plies_left": f["plies_left"][idx].astype(np.float32),
         }
+
+
+class BatchPrefetcher:
+    """Single-thread background CPU batch sampler with optional pinned torch tensors.
+
+    Overlaps CPU ragged policy gathering with GPU forward/backward passes.
+    """
+
+    def __init__(
+        self,
+        buffer: ReplayBuffer,
+        batch_size: int,
+        num_batches: int,
+        *,
+        pin_memory: bool = False,
+        queue_size: int = 2,
+    ) -> None:
+        self._buffer = buffer
+        self._batch_size = batch_size
+        self._num_batches = num_batches
+        self._pin_memory = pin_memory
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_size)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _run(self) -> None:
+        import torch
+
+        try:
+            # Ensure flattened arrays exist once before sampling.
+            self._buffer._flatten()
+            for _ in range(self._num_batches):
+                if self._stop.is_set():
+                    break
+                raw = self._buffer.sample_batch(self._batch_size)
+                tensors = {k: torch.from_numpy(v) for k, v in raw.items()}
+                if self._pin_memory:
+                    tensors = {k: t.pin_memory() for k, t in tensors.items()}
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(tensors, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:  # pragma: no cover - surfaced to consumer
+            self._queue.put(exc)
+
+    def __enter__(self) -> BatchPrefetcher:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def next_batch(self) -> dict[str, Any]:
+        item = self._queue.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def __exit__(self, *args: object) -> None:
+        self._stop.set()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)

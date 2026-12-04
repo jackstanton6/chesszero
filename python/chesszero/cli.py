@@ -105,10 +105,11 @@ def _cmd_match(args: argparse.Namespace) -> int:
         device=device,
         dtype=inference_dtype(cfg, device),
         compile=cfg.selfplay.compile_inference,
+        fp8=cfg.selfplay.fp8_inference,
         opening_plies=cfg.gating.opening_plies,
         max_plies=cfg.selfplay.max_plies,
         concurrency=cfg.selfplay.concurrent_games,
-        search=search_settings(cfg),
+        search=search_settings(cfg, for_match=True),
         pgn_path=run_dir / "matches" / f"gen{args.a}_vs_gen{args.b}.pgn",
         name_a=f"gen {args.a}",
         name_b=f"gen {args.b}",
@@ -121,6 +122,19 @@ def _cmd_match(args: argparse.Namespace) -> int:
         f"white won {r.white_wins}, black won {r.black_wins}"
     )
     print(f"PGN: {r.pgn_path}")
+    return 0
+
+
+def _cmd_ladder(args: argparse.Namespace) -> int:
+    from chesszero.eval.ladder import run_ladder
+    from chesszero.loop import run_dir_for
+
+    cfg = load_config(args.config)
+    if not _check_device(cfg.run.device):
+        return 2
+    run_dir = run_dir_for(cfg)
+    payload = run_ladder(cfg, run_dir)
+    print(f"wrote {run_dir / 'ladder' / 'progress.json'} ({len(payload['entries'])} entrants)")
     return 0
 
 
@@ -139,7 +153,7 @@ COMMANDS: dict[str, tuple[Callable[[argparse.Namespace], int], str]] = {
     "train": (_stage_command("train"), "run the training stage if it is next"),
     "gate": (_stage_command("gate"), "run the gating stage if it is next"),
     "match": (_cmd_match, "play two checkpoints against each other"),
-    "ladder": (_not_yet(4, "ladder"), "rate checkpoints (Ordo) and write progress.json"),
+    "ladder": (_cmd_ladder, "rate checkpoints (Ordo) and write progress.json"),
     "export": (_not_yet(6, "export"), "export a generation to safetensors/ONNX"),
 }
 

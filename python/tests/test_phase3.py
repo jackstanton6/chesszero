@@ -169,3 +169,122 @@ def test_inference_net_load_weights_updates_in_place() -> None:
     expected = InferenceNet(m2, "cpu").evaluate(pieces, meta)[1]
     np.testing.assert_allclose(after, expected, atol=1e-6)
     assert not np.allclose(before, after)
+
+
+def test_resign_threshold_relaxes_when_fp_rate_stays_tiny() -> None:
+    from chesszero.loop import adjust_resign_threshold
+
+    relaxed = adjust_resign_threshold(
+        -0.98, 120, 0, 0.05, target_threshold=-0.9, relax_rate=0.01, relax_min_checks=100
+    )
+    assert -0.98 < relaxed <= -0.9
+
+
+def test_pentanomial_stderr_and_latest_from_generation() -> None:
+    from chesszero.config import GatingCfg
+    from chesszero.eval.elo import pentanomial_stderr
+    from chesszero.eval.gating import effective_gating_cfg
+
+    # All 1-1 splits (DD/WL) across 50 pairs -> zero pair variance!
+    assert pentanomial_stderr((0, 0, 50, 0, 0)) == pytest.approx(0.0)
+    # Mixed pairs have positive stderr.
+    assert 0.0 < pentanomial_stderr((5, 10, 20, 10, 5)) < 0.1
+
+    gcfg = GatingCfg(mode="gate", latest_from_generation=10)
+    assert effective_gating_cfg(gcfg, 9).mode == "gate"
+    assert effective_gating_cfg(gcfg, 10).mode == "latest"
+
+
+def test_moves_left_loss_scale_and_aux_root_wdl() -> None:
+    torch = pytest.importorskip("torch")
+    from chesszero.model.base import NetOutput
+    from chesszero.train.loss import chesszero_loss
+
+    legal = torch.zeros(2, POLICY_SIZE, dtype=torch.bool)
+    legal[:, :4] = True
+    pi = torch.zeros(2, POLICY_SIZE)
+    pi[:, :4] = 0.25
+    batch = {
+        "policy": pi,
+        "legal_mask": legal,
+        "wdl": torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
+        "root_wdl": torch.tensor([[0.7, 0.2, 0.1], [0.1, 0.2, 0.7]]),
+        "plies_left": torch.tensor([80.0, 120.0]),
+    }
+    out = NetOutput(
+        policy=torch.zeros(2, POLICY_SIZE),
+        wdl=torch.zeros(2, 3),
+        moves_left=torch.tensor([0.7, 0.7]),
+        aux_root_wdl=torch.zeros(2, 3),
+    )
+    loss, m = chesszero_loss(out, batch, moves_left_weight=0.1, aux_root_wdl_weight=0.25)
+    assert torch.isfinite(loss)
+    # Normalized moves-left Huber loss stays well-balanced (< 1.0), not ~700.
+    assert m["moves_left_loss"] < 0.2
+    assert "aux_root_wdl_loss" in m
+
+
+def test_ema_and_holdout_val_in_training_loop(tmp_path) -> None:  # noqa: ANN001
+    from chesszero.config import Config, ModelCfg, WindowCfg
+    from chesszero.loop import run_loop
+    from chesszero.train.checkpoint import load_checkpoint
+
+    cfg = Config()
+    cfg.run.name = "ema_test"
+    cfg.run.out_dir = str(tmp_path)
+    cfg.run.device = "cpu"
+    cfg.run.logging = "none"
+    cfg.model = ModelCfg(
+        d_model=32,
+        n_layers=1,
+        n_heads=2,
+        ffn_dim=64,
+        value_hidden=16,
+        moves_left_head=True,
+        aux_root_wdl_head=True,
+    )
+    cfg.search.forced_playout_k = 2.0
+    cfg.search.policy_target_pruning = True
+    cfg.search.dynamic_dirichlet_alpha = True
+    cfg.selfplay.concurrent_games = 8
+    cfg.selfplay.sims_full = 8
+    cfg.selfplay.sims_fast = 4
+    cfg.selfplay.temperature_end = 0.25
+    cfg.selfplay.temperature_q_cutoff = 0.15
+    cfg.selfplay.max_plies = 40
+    cfg.selfplay.games_per_generation = 8
+    cfg.train.batch_size = 32
+    cfg.train.warmup_steps = 5
+    cfg.train.ema_decay = 0.99
+    cfg.train.eval_holdout = True
+    cfg.train.window = WindowCfg(min_samples=100, max_samples=5000, c=500)
+    cfg.gating.games = 4
+    cfg.gating.sims = 8
+
+    state = run_loop(cfg, max_generations=1)
+    assert state["generation"] == 1
+    ckpt = load_checkpoint(tmp_path / "ema_test", 1, with_train_state=True)
+    assert ckpt.train_state is not None
+    assert "raw_model" in ckpt.train_state and "ema_model" in ckpt.train_state
+    assert "val_metrics" in ckpt.meta and "policy_kl" in ckpt.meta["val_metrics"]
+    assert "train_config" in ckpt.meta
+
+
+def test_ladder_helpers(tmp_path) -> None:  # noqa: ANN001
+    from chesszero.eval.ladder import select_opponents, write_progress_json
+
+    assert select_opponents(25, [0, 5, 10, 15, 20], 3) == [0, 15, 20]
+    csv_path = tmp_path / "ratings.csv"
+    csv_path.write_text(
+        "#,PLAYER,RATING,ERROR,POINTS,PLAYED,%\n"
+        "1,gen_00005,120.5,15.0,60,100,60.0\n"
+        "2,gen_00000,0.0,0.0,40,100,40.0\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "progress.json"
+    payload = write_progress_json(
+        csv_path, out, metas={0: {"games_total": 0}, 5: {"games_total": 5000}}
+    )
+    assert [e["generation"] for e in payload["entries"]] == [0, 5]
+    assert payload["entries"][1]["elo"] == 120.5
+    assert payload["entries"][1]["games_seen"] == 5000

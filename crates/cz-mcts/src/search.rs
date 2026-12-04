@@ -17,7 +17,7 @@
 use crate::config::SearchConfig;
 use crate::evaluator::{Evaluation, Evaluator};
 use crate::game::{Game, Wdl};
-use crate::tree::{Node, NodeId, Tree};
+use crate::tree::{Node, NodeId, Proven, Tree};
 
 /// A leaf that needs a network evaluation.
 #[derive(Debug, Clone)]
@@ -34,6 +34,9 @@ pub struct Search<G: Game> {
     /// Position at the root.
     pub root_position: G,
     pub tree: Tree<G::Move>,
+    /// True once Dirichlet noise has been mixed into the current root (enables KataGo
+    /// forced playouts and policy target pruning for full searches only).
+    noise_applied: bool,
 }
 
 impl<G: Game> Search<G> {
@@ -42,6 +45,7 @@ impl<G: Game> Search<G> {
             config,
             root_position,
             tree: Tree::new(),
+            noise_applied: false,
         }
     }
 
@@ -57,9 +61,14 @@ impl<G: Game> Search<G> {
         let mut position = self.root_position.clone();
         while self.tree.nodes[node as usize].expanded {
             node = self.select_child(node);
-            let mv = self.tree.nodes[node as usize]
-                .mv
-                .expect("non-root node has a move");
+            let child = &self.tree.nodes[node as usize];
+            if child.proven == Proven::Win && child.visits > 0 {
+                // Proven forced win for the player who moved into `node` (= loss for the
+                // side to move at `node`): back up directly without a network evaluation.
+                self.backup(node, Wdl::LOSS, false);
+                return None;
+            }
+            let mv = child.mv.expect("non-root node has a move");
             position.play(mv);
         }
 
@@ -68,6 +77,10 @@ impl<G: Game> Search<G> {
         let terminal = position.terminal();
         self.tree.nodes[node as usize].terminal = terminal.is_some();
         if let Some(wdl) = terminal {
+            if wdl == Wdl::LOSS {
+                self.tree.nodes[node as usize].proven = Proven::Win;
+                self.propagate_proven(node);
+            }
             self.backup(node, wdl, false);
             return None;
         }
@@ -105,8 +118,27 @@ impl<G: Game> Search<G> {
         } else {
             self.config.fpu_reduction
         };
-        let fpu = -p.q().unwrap_or(0.0) - reduction;
+        let fpu_scale = if self.config.dynamic_fpu && reduction != 0.0 {
+            let visited_policy: f32 = self
+                .tree
+                .children(parent)
+                .filter_map(|c| {
+                    let n = &self.tree.nodes[c as usize];
+                    (n.visits + n.in_flight > 0).then_some(n.prior)
+                })
+                .sum();
+            visited_policy.sqrt()
+        } else {
+            1.0
+        };
+        let fpu = (-p.q().unwrap_or(0.0) - reduction * fpu_scale).clamp(-1.0, 1.0);
 
+        let forced_k = if parent == 0 && self.noise_applied && self.config.forced_playout_k > 0.0 {
+            self.config.forced_playout_k
+        } else {
+            0.0
+        };
+        let mut best_forced = (f32::NEG_INFINITY, None);
         let mut best = (f32::NEG_INFINITY, p.first_child);
         for child in self.tree.children(parent) {
             let c = &self.tree.nodes[child as usize];
@@ -117,11 +149,54 @@ impl<G: Game> Search<G> {
                 (c.wdl_sum[0] - c.wdl_sum[2] - c.in_flight as f32) / n as f32
             };
             let score = q + explore * c.prior / (1 + n) as f32;
+            if forced_k > 0.0 && n > 0 && c.proven != Proven::Loss {
+                let n_forced = (forced_k * c.prior * parent_n as f32).sqrt().floor() as u32;
+                if n < n_forced && score > best_forced.0 {
+                    best_forced = (score, Some(child));
+                }
+            }
             if score > best.0 {
                 best = (score, child);
             }
         }
-        best.1
+        best_forced.1.unwrap_or(best.1)
+    }
+
+    /// Propagate proven wins and losses upward (MCTS solver / certainty propagation).
+    ///
+    /// Convention: `proven` is from the perspective of the player who moved *into* the
+    /// node. If any child of `p` is `Proven::Win` (good for the player moving out of `p`),
+    /// then `p` is `Proven::Loss` (bad for the player who moved into `p`). If *every*
+    /// child of an expanded `p` is `Proven::Loss`, then `p` is `Proven::Win`.
+    fn propagate_proven(&mut self, start: NodeId) {
+        let mut cur = self.tree.nodes[start as usize].parent;
+        while let Some(p) = cur {
+            if self.tree.nodes[p as usize].proven != Proven::Unknown {
+                break;
+            }
+            let mut any_win = false;
+            let mut all_loss = self.tree.nodes[p as usize].expanded
+                && self.tree.nodes[p as usize].num_children > 0;
+            for c in self.tree.children(p) {
+                match self.tree.nodes[c as usize].proven {
+                    Proven::Win => {
+                        any_win = true;
+                        all_loss = false;
+                        break;
+                    }
+                    Proven::Loss => {}
+                    Proven::Unknown => all_loss = false,
+                }
+            }
+            if any_win {
+                self.tree.nodes[p as usize].proven = Proven::Loss;
+            } else if all_loss {
+                self.tree.nodes[p as usize].proven = Proven::Win;
+            } else {
+                break;
+            }
+            cur = self.tree.nodes[p as usize].parent;
+        }
     }
 
     /// Add `wdl` (from the side-to-move's view at `leaf`) to every node from `leaf` up
@@ -181,17 +256,31 @@ impl<G: Game> Search<G> {
             );
             let first = self.tree.nodes.len() as NodeId;
             let position = &leaf.position;
+            let mut winning_child = None;
             self.tree
                 .nodes
-                .extend(moves.iter().zip(&eval.priors).map(|(&mv, &prior)| {
-                    let mut child = Node::new(Some(mv), Some(node), prior);
-                    child.wins_now = position.is_winning_move(mv);
-                    child
-                }));
+                .extend(
+                    moves
+                        .iter()
+                        .zip(&eval.priors)
+                        .enumerate()
+                        .map(|(j, (&mv, &prior))| {
+                            let mut child = Node::new(Some(mv), Some(node), prior);
+                            child.wins_now = position.is_winning_move(mv);
+                            if child.wins_now {
+                                child.proven = Proven::Win;
+                                winning_child.get_or_insert(first + j as NodeId);
+                            }
+                            child
+                        }),
+                );
             let n = &mut self.tree.nodes[node as usize];
             n.first_child = first;
             n.num_children = u16::try_from(moves.len()).expect("at most 65535 legal moves");
             n.expanded = true;
+            if let Some(win) = winning_child {
+                self.propagate_proven(win);
+            }
         }
         self.backup(node, eval.wdl, true);
     }
@@ -222,7 +311,12 @@ impl<G: Game> Search<G> {
         if children.is_empty() {
             return;
         }
-        let gamma = Gamma::new(self.config.dirichlet_alpha, 1.0).expect("dirichlet_alpha > 0");
+        let alpha = if self.config.dynamic_dirichlet_alpha {
+            (10.83 / children.len() as f32).clamp(0.15, 1.0)
+        } else {
+            self.config.dirichlet_alpha
+        };
+        let gamma = Gamma::new(alpha, 1.0).expect("dirichlet_alpha > 0");
         let noise: Vec<f32> = children.clone().map(|_| gamma.sample(rng)).collect();
         let sum: f32 = noise.iter().sum();
         if sum <= 0.0 || !sum.is_finite() {
@@ -233,6 +327,7 @@ impl<G: Game> Search<G> {
             let p = &mut self.tree.nodes[child as usize].prior;
             *p = (1.0 - eps) * *p + eps * eta / sum;
         }
+        self.noise_applied = true;
     }
 
     /// Convenience driver for tests and the app: run `n` simulations with an evaluator,
@@ -249,7 +344,7 @@ impl<G: Game> Search<G> {
         }
     }
 
-    /// `(move, visits)` for every root child: the improved policy used as training target.
+    /// `(move, visits)` for every root child: the raw search visit counts.
     pub fn root_visits(&self) -> Vec<(G::Move, u32)> {
         self.tree
             .children(0)
@@ -260,22 +355,164 @@ impl<G: Game> Search<G> {
             .collect()
     }
 
+    /// `(move, probability)` training policy target for every root child (sums to 1).
+    ///
+    /// When KataGo forced playouts and policy target pruning are active on a noisy root,
+    /// visits that were only forced onto non-best moves (without beating the best move's
+    /// PUCT score) are subtracted back out before normalising, removing Dirichlet noise
+    /// pollution from the policy target.
+    pub fn root_policy_target(&self) -> Vec<(G::Move, f32)> {
+        let child_ids: Vec<NodeId> = self.tree.children(0).collect();
+        if child_ids.is_empty() {
+            return Vec::new();
+        }
+        if let Some(win) = self.winning_child(0) {
+            return child_ids
+                .iter()
+                .map(|&c| {
+                    (
+                        self.tree.nodes[c as usize].mv.expect("child has a move"),
+                        if c == win { 1.0 } else { 0.0 },
+                    )
+                })
+                .collect();
+        }
+        let has_non_loss = child_ids
+            .iter()
+            .any(|&c| self.tree.nodes[c as usize].proven != Proven::Loss);
+        let raw_counts: Vec<u32> = child_ids
+            .iter()
+            .map(|&c| {
+                let n = &self.tree.nodes[c as usize];
+                if has_non_loss && n.proven == Proven::Loss {
+                    0
+                } else {
+                    n.visits
+                }
+            })
+            .collect();
+        let total_raw: u32 = raw_counts.iter().sum();
+        if total_raw == 0 {
+            let u = 1.0 / child_ids.len() as f32;
+            return child_ids
+                .iter()
+                .map(|&c| (self.tree.nodes[c as usize].mv.expect("child has a move"), u))
+                .collect();
+        }
+        if !self.noise_applied
+            || !self.config.policy_target_pruning
+            || self.config.forced_playout_k <= 0.0
+        {
+            let inv = 1.0 / total_raw as f32;
+            return child_ids
+                .iter()
+                .zip(raw_counts)
+                .map(|(&c, n)| {
+                    (
+                        self.tree.nodes[c as usize].mv.expect("child has a move"),
+                        n as f32 * inv,
+                    )
+                })
+                .collect();
+        }
+
+        // Find the most-visited child c* (ties broken by prior).
+        let best_id = *child_ids
+            .iter()
+            .max_by(|&&a, &&b| {
+                let (na, nb) = (&self.tree.nodes[a as usize], &self.tree.nodes[b as usize]);
+                na.visits
+                    .cmp(&nb.visits)
+                    .then(na.prior.total_cmp(&nb.prior))
+                    .then(std::cmp::Ordering::Greater)
+            })
+            .expect("non-empty");
+        let root_n = self.tree.root().visits.max(1);
+        let explore = self.config.cpuct(root_n) * (root_n as f32).sqrt();
+        let best = &self.tree.nodes[best_id as usize];
+        let u_star = best.q().unwrap_or(0.0) + explore * best.prior / (1 + best.visits) as f32;
+        let k = self.config.forced_playout_k;
+
+        let mut pruned: Vec<u32> = Vec::with_capacity(child_ids.len());
+        for &cid in &child_ids {
+            let c = &self.tree.nodes[cid as usize];
+            if cid == best_id || c.visits == 0 {
+                pruned.push(c.visits);
+                continue;
+            }
+            let n_forced = (k * c.prior * root_n as f32).sqrt().floor() as u32;
+            let min_n = c.visits.saturating_sub(n_forced);
+            let q_c = c.q().unwrap_or(-1.0);
+            let mut keep = if q_c >= u_star {
+                c.visits
+            } else {
+                let target = ((explore * c.prior / (u_star - q_c)) - 1.0).ceil().max(0.0) as u32;
+                target.clamp(min_n, c.visits)
+            };
+            // Drop single-visit forced probes completely.
+            if keep < c.visits && keep <= 1 {
+                keep = 0;
+            }
+            pruned.push(keep);
+        }
+        let total: u32 = pruned.iter().sum::<u32>().max(1);
+        let inv = 1.0 / total as f32;
+        child_ids
+            .iter()
+            .zip(pruned)
+            .map(|(&c, n)| {
+                (
+                    self.tree.nodes[c as usize].mv.expect("child has a move"),
+                    n as f32 * inv,
+                )
+            })
+            .collect()
+    }
+
     /// Choose the move to play. `temperature == 0` -> most visits (ties: higher prior);
     /// otherwise sample with probability proportional to `visits^(1/temperature)`.
     ///
-    /// A move that wins on the spot is always played, whatever the visits or temperature.
+    /// A move that wins on the spot (or has a proven mate) is always played, whatever
+    /// the visits or temperature.
     ///
     /// Panics if the root has no children (search not run, or a terminal root).
     pub fn choose_move(&self, temperature: f32, rng: &mut impl rand::Rng) -> G::Move {
+        self.choose_move_with_q_cutoff(temperature, 0.0, rng)
+    }
+
+    /// Like [`Search::choose_move`], optionally filtering out moves whose mean value `Q`
+    /// trails the best visited move by more than `q_cutoff` during temperature sampling
+    /// (prevents sampling tactical blunders in the middlegame while keeping opening
+    /// diversity). `q_cutoff <= 0` disables filtering.
+    pub fn choose_move_with_q_cutoff(
+        &self,
+        temperature: f32,
+        q_cutoff: f32,
+        rng: &mut impl rand::Rng,
+    ) -> G::Move {
         if let Some(win) = self.winning_child(0) {
             return self.tree.nodes[win as usize].mv.expect("child has a move");
         }
-        let children: Vec<&Node<G::Move>> = self
+        let all_children: Vec<&Node<G::Move>> = self
             .tree
             .children(0)
             .map(|c| &self.tree.nodes[c as usize])
             .collect();
-        assert!(!children.is_empty(), "choose_move needs an expanded root");
+        assert!(
+            !all_children.is_empty(),
+            "choose_move needs an expanded root"
+        );
+        // Prefer non-Loss children when any exist.
+        let non_loss: Vec<&Node<G::Move>> = all_children
+            .iter()
+            .copied()
+            .filter(|c| c.proven != Proven::Loss)
+            .collect();
+        let children = if non_loss.is_empty() {
+            all_children
+        } else {
+            non_loss
+        };
         let best = || {
             children
                 .iter()
@@ -293,33 +530,66 @@ impl<G: Game> Search<G> {
         if temperature <= 0.0 {
             return best();
         }
+        // Optional Q-drop filter: keep moves within `q_cutoff` of the best visited Q.
+        let eligible: Vec<&Node<G::Move>> = if q_cutoff > 0.0 {
+            let max_q = children
+                .iter()
+                .filter_map(|c| c.q())
+                .fold(f32::NEG_INFINITY, f32::max);
+            if max_q.is_finite() {
+                let kept: Vec<&Node<G::Move>> = children
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        c.visits > 0 && c.q().unwrap_or(f32::NEG_INFINITY) >= max_q - q_cutoff
+                    })
+                    .collect();
+                if kept.is_empty() { children } else { kept }
+            } else {
+                children
+            }
+        } else {
+            children
+        };
         // visits^(1/T), computed relative to the max in log space so it cannot overflow
         // even at small T.
-        let max = children.iter().map(|c| c.visits).max().unwrap_or(0);
+        let max = eligible.iter().map(|c| c.visits).max().unwrap_or(0);
         if max == 0 {
-            return best();
+            return eligible
+                .iter()
+                .max_by(|a, b| {
+                    a.visits
+                        .cmp(&b.visits)
+                        .then(a.prior.total_cmp(&b.prior))
+                        .then(std::cmp::Ordering::Greater)
+                })
+                .expect("non-empty")
+                .mv
+                .expect("child has a move");
         }
         let inv_t = 1.0 / temperature as f64;
-        let weights: Vec<f64> = children
+        let weights: Vec<f64> = eligible
             .iter()
             .map(|c| (c.visits as f64 / max as f64).powf(inv_t))
             .collect();
         let total: f64 = weights.iter().sum();
         let mut x = rng.random::<f64>() * total;
-        for (c, w) in children.iter().zip(&weights) {
+        for (c, w) in eligible.iter().zip(&weights) {
             if x < *w {
                 return c.mv.expect("child has a move");
             }
             x -= w;
         }
-        best() // floating-point leftovers
+        eligible[0].mv.expect("child has a move") // floating-point leftovers
     }
 
-    /// The first child of `parent` whose move wins on the spot, if any.
+    /// The first child of `parent` whose move is a proven win (mate in 1 or deeper
+    /// propagated forced mate), if any.
     fn winning_child(&self, parent: NodeId) -> Option<NodeId> {
-        self.tree
-            .children(parent)
-            .find(|&c| self.tree.nodes[c as usize].wins_now)
+        self.tree.children(parent).find(|&c| {
+            let n = &self.tree.nodes[c as usize];
+            n.wins_now || n.proven == Proven::Win
+        })
     }
 
     /// Tree reuse: play `mv` at the root and make its child the new root, keeping the
@@ -333,6 +603,7 @@ impl<G: Game> Search<G> {
     /// expanded the new tree is a bare root. Call only with no leaves in flight.
     pub fn advance(&mut self, mv: G::Move) {
         self.root_position.play(mv);
+        self.noise_applied = false;
         let old = std::mem::take(&mut self.tree);
         let child = old
             .children(0)
@@ -570,5 +841,47 @@ mod tests {
         search.apply(&b, &uniform());
         assert_eq!(search.tree.nodes.len(), 4);
         assert_eq!(search.tree.root().visits, 2);
+    }
+
+    #[test]
+    fn phase3_forced_playouts_and_policy_pruning_clean_target() {
+        let cfg = SearchConfig {
+            forced_playout_k: 2.0,
+            policy_target_pruning: true,
+            ..SearchConfig::default()
+        };
+        let mut search = Search::new(Endless, cfg);
+        let root = search.select_leaf().unwrap();
+        search.apply(&root, &uniform());
+        search.add_root_noise(&mut rng());
+        // Simulate: child 0 is winning (Q = +0.8), child 1 and 2 are losing (Q = -0.8).
+        let ids: Vec<NodeId> = search.tree.children(0).collect();
+        search.tree.nodes[0].visits = 200;
+        search.tree.nodes[ids[0] as usize].visits = 160;
+        search.tree.nodes[ids[0] as usize].wdl_sum = [144.0, 0.0, 16.0];
+        search.tree.nodes[ids[1] as usize].visits = 25;
+        search.tree.nodes[ids[1] as usize].wdl_sum = [2.5, 0.0, 22.5];
+        search.tree.nodes[ids[2] as usize].visits = 15;
+        search.tree.nodes[ids[2] as usize].wdl_sum = [1.5, 0.0, 13.5];
+
+        let target = search.root_policy_target();
+        let sum: f32 = target.iter().map(|&(_, p)| p).sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        // Pruning must shift probability mass toward the genuinely strong move 0.
+        assert!(target[0].1 > 160.0 / 200.0);
+    }
+
+    #[test]
+    fn phase3_temperature_q_cutoff_filters_blunders() {
+        let mut search = expanded_root();
+        let ids: Vec<NodeId> = search.tree.children(0).collect();
+        search.tree.nodes[ids[0] as usize].visits = 50;
+        search.tree.nodes[ids[0] as usize].wdl_sum = [40.0, 10.0, 0.0]; // Q = +0.8
+        search.tree.nodes[ids[1] as usize].visits = 50;
+        search.tree.nodes[ids[1] as usize].wdl_sum = [0.0, 10.0, 40.0]; // Q = -0.8
+        let mut r = rng();
+        for _ in 0..100 {
+            assert_eq!(search.choose_move_with_q_cutoff(1.0, 0.15, &mut r), 0);
+        }
     }
 }

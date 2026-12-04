@@ -168,31 +168,51 @@ _FLAG_PLANES = [
 ]
 
 
+_UNPACK_CACHE: dict[object, tuple] = {}
+
+
+def _unpack_constants(device):  # noqa: ANN001, ANN202
+    """Per-device cached bit-shift and flag tensors so unpack never does H2D copies."""
+    import torch
+
+    cached = _UNPACK_CACHE.get(device)
+    if cached is None:
+        shifts = torch.arange(64, device=device, dtype=torch.int64)
+        flag_bits = torch.tensor([b for _, b in _FLAG_PLANES], device=device, dtype=torch.int64)
+        flag_planes = torch.tensor([p for p, _ in _FLAG_PLANES], device=device, dtype=torch.int64)
+        cached = (shifts, flag_bits, flag_planes)
+        _UNPACK_CACHE[device] = cached
+    return cached
+
+
 def unpack_planes_torch(pieces, meta, dtype=None):  # noqa: ANN001, ANN201 (torch is optional here)
     """:func:`unpack_planes` on the GPU: ``pieces`` int64 ``(N, 12)`` (the uint64 bitboards
     reinterpreted), ``meta`` uint8 ``(N, 4)``, both torch tensors on any device. Returns
     ``(N, 22, 8, 8)`` in ``dtype`` (default float32) on the same device.
 
     Sending this compact form (100 bytes per position) instead of float planes (5.6 kB)
-    cuts host-to-GPU traffic by 56x and spares the CPU from filling planes.
-    Bit ``i`` is extracted as ``(x >> i) & 1``; for ``i = 63`` the arithmetic shift of a
-    negative int64 still leaves the sign bit in bit 0, so all 64 squares come out right.
+    cuts host-to-GPU traffic by 56x and spares the CPU from filling planes. Constant index
+    and bit-mask tensors are cached per device so no pageable host-to-device copy occurs
+    during inference or training.
     """
     import torch
 
     dtype = dtype or torch.float32
     n, device = pieces.shape[0], pieces.device
-    shifts = torch.arange(64, device=device)
+    shifts, flag_bits, flag_planes = _unpack_constants(device)
     planes = torch.zeros((n, NUM_PLANES, 64), dtype=dtype, device=device)
     planes[:, :12] = ((pieces.unsqueeze(-1) >> shifts) & 1).to(dtype)
 
-    flags = meta[:, 0].long()
-    flag_planes = [p for p, _ in _FLAG_PLANES]
-    flag_bits = torch.tensor([b for _, b in _FLAG_PLANES], device=device)
+    flags = meta[:, 0].to(torch.int64)
     set_ = ((flags[:, None] & flag_bits) != 0).to(dtype)  # (N, 7)
     planes[:, flag_planes] = set_[:, :, None].expand(-1, -1, 64)
-    ep = meta[:, 1].long()  # 255 = none never equals a square
+    ep = meta[:, 1].to(torch.int64)  # 255 = none never equals a square
     planes[:, 18] = (shifts[None, :] == ep[:, None]).to(dtype)
-    planes[:, 19] = (meta[:, 2].float() / 100.0).to(dtype)[:, None]
+    planes[:, 19] = (meta[:, 2].to(dtype) * (1.0 / 100.0))[:, None]
     planes[:, 21] = 1
     return planes.view(n, NUM_PLANES, 8, 8)
+
+
+def unpack_tokens_torch(pieces, meta, dtype=None):  # noqa: ANN001, ANN201
+    """Directly unpack compact positions into ``(N, 64, 22)`` square-token layout."""
+    return unpack_planes_torch(pieces, meta, dtype=dtype).flatten(2).transpose(1, 2)

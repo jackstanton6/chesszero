@@ -209,7 +209,7 @@ help. CUDA graphs (`torch.compile(mode="reduce-overhead")`) were tried too: +5% 
 | `encode_fen_compact(fen)` | `-> (ndarray[uint64] (12,), ndarray[uint8] (4,))` | the §13.1 `pieces`/`meta` of one position; `unpack_planes` must reproduce `encode_fen` from it |
 | `fen_after(fen, uci)`, `game_outcome(fen)` | `-> str`, `-> str \| None` | small rules helpers (mate-in-1 suite) |
 | `q_to_centipawns(q)` | `-> int` | same formula as the app |
-| `SelfPlayManager(seed, **settings)` | class | any `SelfPlayConfig` / `SearchConfig` field by name; unknown names raise. Match mode: `paired_openings`, `random_opening_min_plies`, `max_games` |
+| `SelfPlayManager(seed, **settings)` | class | any `SelfPlayConfig` (`concurrent_games`, `sims_full`, `sims_fast`, `p_full`, `temperature`, `temperature_end`, `temperature_plies`, `temperature_q_cutoff`, `random_opening_plies`, `random_opening_min_plies`, `paired_openings`, `max_games`, `target_batch`, `max_plies`, `tree_reuse`, `policy_softmax_temp`, `resign_*`) or `SearchConfig` (`cpuct_*`, `fpu_reduction`, `root_fpu_reduction`, `dynamic_fpu`, `dirichlet_*`, `dynamic_dirichlet_alpha`, `forced_playout_k`, `policy_target_pruning`, `max_leaves_per_tree`) field by name; unknown names raise |
 | `.prepare_batch()` | `-> (ndarray[uint64] (n,12), ndarray[uint8] (n,4))` | compact leaves (one per active game, more with `target_batch`); `n == 0` once a `max_games` manager is done; GIL released, all cores |
 | `.batch_roots()` | `-> list[(game_index, white_to_move)]` | who owns each leaf's search (matches split batches by it) |
 | `.apply_batch(policy_logits, wdl_logits)` | `(n,1858) f32, (n,3) f32` | C-contiguous float32 |

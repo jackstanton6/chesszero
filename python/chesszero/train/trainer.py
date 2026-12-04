@@ -1,27 +1,25 @@
 """Training loop for one generation.
 
-Steps (docs/ARCHITECTURE.md, "Training"):
+Upgraded for Phase 4 throughput and final model quality:
 
-1. Load the newest chunks into the :class:`~chesszero.train.buffer.ReplayBuffer`.
-2. ``steps = steps_for_generation(new_samples, batch_size, target_sample_reuse)``.
-3. For each step: sample a batch, unpack planes on the GPU, forward under
-   ``torch.autocast(dtype=torch.bfloat16)`` (Blackwell supports bf16 natively, so no
-   GradScaler is needed), compute :func:`~chesszero.train.loss.chesszero_loss`,
-   backward, clip gradients, AdamW step, LR schedule (linear warm-up, then constant;
-   manual drops by editing the config and resuming).
-4. Log metrics; save the next checkpoint at the end.
-
-Generations: checkpoint ``G`` is trained into checkpoint ``G + 1`` on the window that
-ends with self-play generation ``G`` (played by the best net at the time). Training
-always continues from the newest checkpoint, gated or not (AlphaGo Zero); gating only
-decides which net plays self-play.
-
-A crash mid-training loses that generation's training only: the loop restarts it from
-checkpoint ``G`` (minutes at Phase 2 scale; Phase 4 may add mid-generation saves).
+- **EMA / SWA weights** (``train.ema_decay > 0``): maintains an exponential moving average
+  of weights for self-play, gating, ladder and export (saved in ``model.safetensors``),
+  while continuing AdamW gradient updates on the raw weights stored in ``train_state.pt``.
+- **Zero per-step CUDA syncs**: accumulates losses/metrics as 0-D GPU tensors and syncs
+  ``.item()`` only once every ``log_every`` steps.
+- **Async CPU prefetch + pinned H2D transfers** via :class:`BatchPrefetcher`.
+- **Fused AdamW** on CUDA with ``betas=(0.9, adam_beta2)`` and positional/bias/norm
+  parameters excluded from weight decay.
+- **Optional ``torch.compile``** for training (``train.compile: true``) and automatic
+  ``GradScaler`` when ``precision: fp16``.
+- **Pre-train held-out validation** (``train.eval_holdout: true``): logs policy KL and
+  value loss on the newest self-play chunks *before* training on them to catch overfitting
+  immediately.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,12 +28,21 @@ import torch
 
 from chesszero.config import Config, WindowCfg
 from chesszero.data.format import unpack_planes_torch
+from chesszero.inference import _triton_available, configure_cuda_backends
 from chesszero.metrics import MetricLogger, NullLogger
 from chesszero.model.base import ChessNet
 from chesszero.selfplay.driver import autocast_dtype
-from chesszero.train.buffer import ReplayBuffer, list_chunks, steps_for_generation
+from chesszero.train.buffer import (
+    BatchPrefetcher,
+    ReplayBuffer,
+    list_chunks,
+    steps_for_generation,
+)
 from chesszero.train.checkpoint import load_checkpoint, save_checkpoint
-from chesszero.train.loss import chesszero_loss
+from chesszero.train.loss import chesszero_loss, chesszero_loss_tensors
+
+HOLDOUT_MAX_SAMPLES = 8192
+"""Maximum samples from the newest generation evaluated for pre-train held-out metrics."""
 
 
 @dataclass
@@ -45,32 +52,80 @@ class TrainResult:
     new_samples: int
     window_samples: int
     metrics: dict[str, float] = field(default_factory=dict)  # mean over the generation
+    val_metrics: dict[str, float] = field(default_factory=dict)  # pre-train held-out metrics
     buffer: ReplayBuffer | None = None  # pass back in next generation to skip reloading
 
 
-def _to_device(batch: dict[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
-    return {k: torch.from_numpy(v).to(device, non_blocking=True) for k, v in batch.items()}
+def _to_device(
+    batch: dict[str, np.ndarray] | dict[str, torch.Tensor], device: torch.device
+) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
+    for k, v in batch.items():
+        t = v if isinstance(v, torch.Tensor) else torch.from_numpy(v)
+        out[k] = t.to(device, non_blocking=True)
+    return out
 
 
-def make_optimizer(model: ChessNet, cfg: Config) -> torch.optim.Optimizer:
-    """AdamW with weight decay on matrices only. Decaying biases and LayerNorm gains
-    just pulls them towards 0 for no regularisation benefit."""
-    decay = [p for p in model.parameters() if p.ndim >= 2]
-    no_decay = [p for p in model.parameters() if p.ndim < 2]
+def _no_decay_param(name: str, param: torch.Tensor) -> bool:
+    """Exclude 1-D params (biases, norms) and positional embeddings from weight decay."""
+    if param.ndim < 2:
+        return True
+    return name == "pos" or name.endswith(".pos") or name.endswith(".rel_pos_table")
+
+
+def make_optimizer(
+    model: ChessNet, cfg: Config, device: torch.device | None = None
+) -> torch.optim.Optimizer:
+    """AdamW with weight decay on weight matrices only (fused CUDA kernel when available)."""
+    decay = [
+        p for n, p in model.named_parameters() if p.requires_grad and not _no_decay_param(n, p)
+    ]
+    no_decay = [p for n, p in model.named_parameters() if p.requires_grad and _no_decay_param(n, p)]
     if cfg.train.optimizer != "adamw":
         raise ValueError(f"unsupported optimizer {cfg.train.optimizer!r}")
+    use_fused = device is not None and device.type == "cuda"
     return torch.optim.AdamW(
         [
             {"params": decay, "weight_decay": cfg.train.weight_decay},
             {"params": no_decay, "weight_decay": 0.0},
         ],
         lr=cfg.train.lr,
+        betas=(0.9, cfg.train.adam_beta2),
+        fused=use_fused,
     )
 
 
 def learning_rate(cfg: Config, step: int) -> float:
     """Linear warm-up over ``warmup_steps`` (counted over the whole run), then constant."""
     return cfg.train.lr * min(1.0, (step + 1) / max(1, cfg.train.warmup_steps))
+
+
+@torch.no_grad()
+def _init_ema(model: ChessNet) -> dict[str, torch.Tensor]:
+    return {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+
+@torch.no_grad()
+def _update_ema(ema: dict[str, torch.Tensor], model: ChessNet, decay: float) -> None:
+    one_minus = 1.0 - decay
+    for k, v in model.state_dict().items():
+        target = ema[k]
+        if target.is_floating_point():
+            target.mul_(decay).add_(v.detach(), alpha=one_minus)
+        else:
+            target.copy_(v)
+
+
+def _forward_model(
+    forward_fn: object,
+    batch: dict[str, torch.Tensor],
+    use_tokens: bool,
+    dtype: torch.dtype | None,
+) -> object:
+    planes = unpack_planes_torch(batch["pieces"], batch["meta"], dtype=dtype)
+    if use_tokens:
+        return forward_fn(planes.flatten(2).transpose(1, 2))  # type: ignore[operator]
+    return forward_fn(planes)  # type: ignore[operator]
 
 
 def train_generation(
@@ -89,6 +144,8 @@ def train_generation(
     run_dir = Path(run_dir)
     logger = logger or NullLogger()
     device = torch.device(cfg.run.device)
+    if device.type == "cuda":
+        configure_cuda_backends()
     amp = autocast_dtype(cfg, device)
     torch.manual_seed(cfg.run.seed * 7919 + generation)
 
@@ -97,63 +154,170 @@ def train_generation(
     samples_before = int(meta.get("samples_total", 0))
     step = int(meta.get("train_steps_total", 0))
 
+    # When EMA is active, model.safetensors holds the EMA weights while train_state.pt
+    # holds the raw training weights so gradient updates continue smoothly without drift.
+    ema_decay = cfg.train.ema_decay
+    ema_state: dict[str, torch.Tensor] | None = None
+    if ckpt.train_state is not None and "raw_model" in ckpt.train_state:
+        model.load_state_dict({k: v.to(device) for k, v in ckpt.train_state["raw_model"].items()})
+    if ema_decay > 0.0:
+        if ckpt.train_state is not None and "ema_model" in ckpt.train_state:
+            ema_state = {k: v.to(device) for k, v in ckpt.train_state["ema_model"].items()}
+        else:
+            ema_state = _init_ema(model)
+
     selfplay_dir = run_dir / "selfplay"
     new_chunks = sorted((selfplay_dir / f"gen_{generation:05d}").glob("chunk_*.npz"))
     if not new_chunks:
         raise FileNotFoundError(f"no self-play chunks for generation {generation}")
+
+    # Pre-train held-out validation on the newest chunks *before* training on them.
+    val_metrics: dict[str, float] = {}
+    if cfg.train.eval_holdout:
+        # Evaluate the inference weights (EMA if present, else current model).
+        eval_model = ckpt.model
+        if ema_state is not None:
+            saved_raw = _init_ema(model)
+            model.load_state_dict(ema_state)
+            val_metrics = evaluate_on_chunks(
+                model,
+                new_chunks,
+                device,
+                batch_size=min(cfg.train.batch_size, 1024),
+                max_samples=HOLDOUT_MAX_SAMPLES,
+                amp_dtype=amp,
+            )
+            model.load_state_dict(saved_raw)
+        else:
+            val_metrics = evaluate_on_chunks(
+                eval_model,
+                new_chunks,
+                device,
+                batch_size=min(cfg.train.batch_size, 1024),
+                max_samples=HOLDOUT_MAX_SAMPLES,
+                amp_dtype=amp,
+            )
+        for k, v in val_metrics.items():
+            logger.scalar(f"val/{k}", v, generation)
+
+    effective_q_mix = (
+        cfg.train.value_q_mix if generation >= cfg.train.value_q_mix_from_generation else 0.0
+    )
     if buffer is None or buffer.total_samples_seen != samples_before:
         rng = np.random.default_rng(cfg.run.seed * 104_729 + generation)
-        buffer = ReplayBuffer(cfg.train.window, rng, cfg.train.value_q_mix)
+        buffer = ReplayBuffer(cfg.train.window, rng, effective_q_mix)
         if generation > 0:
             buffer.fill_newest(list_chunks(selfplay_dir, generation - 1), samples_before)
+    else:
+        buffer.value_q_mix = effective_q_mix
     new_samples = buffer.add_chunks(new_chunks)
 
-    opt = make_optimizer(model, cfg)
-    if ckpt.train_state is not None:
+    opt = make_optimizer(model, cfg, device)
+    if ckpt.train_state is not None and "optimizer" in ckpt.train_state:
         opt.load_state_dict(ckpt.train_state["optimizer"])
+        # Re-apply current config weight_decay in case the user edited the YAML.
+        opt.param_groups[0]["weight_decay"] = cfg.train.weight_decay
+        for group in opt.param_groups:
+            group["betas"] = (0.9, cfg.train.adam_beta2)
+
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp == torch.float16))
+
+    train_fn: object = model
+    if cfg.train.compile and device.type == "cuda":
+        if _triton_available():
+            train_fn = torch.compile(model)
+        else:
+            warnings.warn(
+                "train.compile=True needs Triton; running training in eager mode",
+                stacklevel=2,
+            )
 
     steps = steps_for_generation(new_samples, cfg.train.batch_size, cfg.train.target_sample_reuse)
     model.train()
     sums: dict[str, float] = {}
-    window: dict[str, float] = {}
-    for i in range(steps):
+    window_t: dict[str, torch.Tensor] = {}
+    use_prefetch = cfg.train.prefetch and steps > 1
+    pin_mem = device.type == "cuda"
+
+    def run_step(raw_batch: dict[str, np.ndarray] | dict[str, torch.Tensor], i: int) -> None:
+        nonlocal step, window_t
         lr = learning_rate(cfg, step)
         for group in opt.param_groups:
             group["lr"] = lr
-        batch = _to_device(buffer.sample_batch(cfg.train.batch_size), device)
+        batch = _to_device(raw_batch, device)
         with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
-            out = model(unpack_planes_torch(batch["pieces"], batch["meta"]))
-        loss, metrics = chesszero_loss(
-            out, batch, cfg.train.value_loss_weight, cfg.train.moves_left_loss_weight
+            planes = unpack_planes_torch(batch["pieces"], batch["meta"], dtype=amp)
+            out = train_fn(planes)  # type: ignore[operator]
+        loss, metrics_t = chesszero_loss_tensors(
+            out,
+            batch,
+            cfg.train.value_loss_weight,
+            cfg.train.moves_left_loss_weight,
+            cfg.train.aux_root_wdl_weight,
         )
         opt.zero_grad(set_to_none=True)
-        loss.backward()
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
-        opt.step()
+        if scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
+            scaler.step(opt)
+            scaler.update()
+        else:
+            loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
+            opt.step()
         step += 1
 
-        metrics["grad_norm"] = float(grad_norm)
-        for k, v in metrics.items():
-            sums[k] = sums.get(k, 0.0) + v
-            window[k] = window.get(k, 0.0) + v
+        if ema_state is not None:
+            d = min(ema_decay, (1.0 + step) / (10.0 + step))
+            _update_ema(ema_state, model, d)
+
+        metrics_t["grad_norm"] = grad_norm.detach()
+        for k, v in metrics_t.items():
+            window_t[k] = v if k not in window_t else window_t[k] + v
+
         if (i + 1) % log_every == 0 or i + 1 == steps:
             n = (i % log_every) + 1
-            for k, v in window.items():
-                logger.scalar(f"train/{k}", v / n, step)
+            for k, v_t in window_t.items():
+                val = float(v_t.item())
+                sums[k] = sums.get(k, 0.0) + val
+                logger.scalar(f"train/{k}", val / n, step)
             logger.scalar("train/lr", lr, step)
-            window = {}
+            window_t = {}
+
+    if use_prefetch:
+        with BatchPrefetcher(buffer, cfg.train.batch_size, steps, pin_memory=pin_mem) as pf:
+            for i in range(steps):
+                run_step(pf.next_batch(), i)
+    else:
+        for i in range(steps):
+            run_step(buffer.sample_batch(cfg.train.batch_size), i)
 
     mean = {k: v / steps for k, v in sums.items()}
-    train_state = {"optimizer": opt.state_dict(), "step": step}
+    train_state: dict[str, object] = {"optimizer": opt.state_dict(), "step": step}
+    if ema_state is not None:
+        raw_cpu = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
+        ema_cpu = {k: v.detach().float().cpu() for k, v in ema_state.items()}
+        train_state["raw_model"] = raw_cpu
+        train_state["ema_model"] = ema_cpu
+        model.load_state_dict(ema_state)
+
     new_meta = {
         "parent": generation,
         "games_total": int(meta.get("games_total", 0)) + _count_games(new_chunks),
         "samples_total": buffer.total_samples_seen,
         "train_steps_total": step,
         "train_metrics": mean,
+        "val_metrics": val_metrics,
+        "train_config": {
+            "lr": cfg.train.lr,
+            "value_q_mix": effective_q_mix,
+            "ema_decay": ema_decay,
+            "batch_size": cfg.train.batch_size,
+        },
     }
     d = save_checkpoint(run_dir, generation + 1, model, new_meta, train_state)
-    return TrainResult(d, steps, new_samples, len(buffer), mean, buffer)
+    return TrainResult(d, steps, new_samples, len(buffer), mean, val_metrics, buffer)
 
 
 def _count_games(chunk_paths: list[Path]) -> int:
@@ -171,20 +335,35 @@ def evaluate_on_chunks(
     chunk_paths: list[Path],
     device: torch.device | str = "cpu",
     batch_size: int = 512,
+    max_samples: int | None = None,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
-    """Mean loss metrics of ``model`` over every sample of ``chunk_paths`` (held-out
-    data: use self-play chunks no checkpoint under test was trained on)."""
+    """Mean loss metrics of ``model`` over samples of ``chunk_paths`` (held-out data)."""
     device = torch.device(device)
     buf = ReplayBuffer(WindowCfg(min_samples=0, max_samples=10**12), np.random.default_rng(0))
     buf.add_chunks(chunk_paths)
+    was_training = model.training
     model.eval()
     n = len(buf)
+    if n == 0:
+        if was_training:
+            model.train()
+        return {}
+    if max_samples is not None and n > max_samples:
+        indices = np.linspace(0, n - 1, max_samples, dtype=np.int64)
+    else:
+        indices = np.arange(n, dtype=np.int64)
+    total_eval = len(indices)
     sums: dict[str, float] = {}
-    for start in range(0, n, batch_size):
-        idx = np.arange(start, min(n, start + batch_size))
+    for start in range(0, total_eval, batch_size):
+        idx = indices[start : start + batch_size]
         batch = _to_device(buf.batch_at(idx), device)
-        planes = unpack_planes_torch(batch["pieces"], batch["meta"])
-        _, metrics = chesszero_loss(model(planes), batch)
+        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            planes = unpack_planes_torch(batch["pieces"], batch["meta"], dtype=amp_dtype)
+            out = model(planes)
+        _, metrics = chesszero_loss(out, batch)
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v * len(idx)
-    return {k: v / n for k, v in sums.items()}
+    if was_training:
+        model.train()
+    return {k: v / total_eval for k, v in sums.items()}

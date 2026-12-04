@@ -12,9 +12,15 @@ pub struct SelfPlayConfig {
     pub sims_fast: u32,
     pub p_full: f32,
     /// Sample moves proportionally to visits^(1/temperature) for the first
-    /// `temperature_plies` plies, then play the most-visited move.
+    /// `temperature_plies` plies (decaying linearly from `temperature` to
+    /// `temperature_end`), then play the most-visited move.
     pub temperature: f32,
+    pub temperature_end: f32,
     pub temperature_plies: u32,
+    /// Exclude moves whose root Q trails the best visited move by more than this when
+    /// sampling with temperature > 0 (applied from ply 6 onward to preserve opening
+    /// variety while preventing middlegame blunders). 0 disables filtering.
+    pub temperature_q_cutoff: f32,
     /// Play `0..=random_opening_plies` uniformly random legal moves at the start of each
     /// game for opening diversity (no human opening book: pure zero).
     pub random_opening_plies: u32,
@@ -57,7 +63,9 @@ impl Default for SelfPlayConfig {
             sims_fast: 80,
             p_full: 0.25,
             temperature: 1.0,
+            temperature_end: 1.0,
             temperature_plies: 30,
+            temperature_q_cutoff: 0.0,
             random_opening_plies: 4,
             random_opening_min_plies: 0,
             paired_openings: false,

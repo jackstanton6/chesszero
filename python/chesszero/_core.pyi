@@ -31,13 +31,15 @@ def q_to_centipawns(q: float) -> int: ...
 class SelfPlayManager:
     def __init__(self, seed: int, **settings: float | int | bool) -> None:
         """Any field of cz_selfplay::SelfPlayConfig (concurrent_games, sims_full,
-        sims_fast, p_full, temperature, temperature_plies, random_opening_plies,
-        random_opening_min_plies, paired_openings, max_games, target_batch, max_plies,
-        tree_reuse, policy_softmax_temp, resign_enabled, resign_threshold, resign_disabled_fraction)
+        sims_fast, p_full, temperature, temperature_end, temperature_plies,
+        temperature_q_cutoff, random_opening_plies, random_opening_min_plies,
+        paired_openings, max_games, target_batch, max_plies, tree_reuse,
+        policy_softmax_temp, resign_enabled, resign_threshold, resign_disabled_fraction)
         or cz_mcts::SearchConfig (cpuct_init, cpuct_base, fpu_reduction,
-        root_fpu_reduction, dirichlet_alpha, dirichlet_epsilon, max_leaves_per_tree).
-        Unknown names raise
-        ValueError; sims_full and sims_fast must be >= 2."""
+        root_fpu_reduction, dynamic_fpu, dirichlet_alpha, dirichlet_epsilon,
+        dynamic_dirichlet_alpha, forced_playout_k, policy_target_pruning,
+        max_leaves_per_tree). Unknown names raise ValueError; sims_full and sims_fast
+        must be >= 2."""
     @property
     def num_slots(self) -> int: ...
     @property

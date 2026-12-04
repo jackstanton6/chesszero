@@ -74,4 +74,39 @@ mod tests {
             "root value turns towards the proven win"
         );
     }
+
+    #[test]
+    fn phase3_solver_propagates_mate_in_two() {
+        // White to move (Kb6, Rb1 vs Ka8): any non-stalemate waiting rook move on the
+        // first rank (Ra1+, Rd1, Re1, ...) forces Kb8 followed by back-rank mate.
+        let p = pos("k7/8/1K6/8/8/8/8/1R6 w - - 0 1");
+        let mut search = Search::new(p.clone(), SearchConfig::default());
+        search.run(&mut UniformEvaluator, 120);
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0);
+        let mv = search.choose_move(0.0, &mut rng);
+        let child = search
+            .tree
+            .children(0)
+            .find(|&c| search.tree.nodes[c as usize].mv == Some(mv))
+            .unwrap();
+        assert_eq!(
+            search.tree.nodes[child as usize].proven,
+            cz_mcts::Proven::Win
+        );
+        let mut after = p.clone();
+        after.play(mv).unwrap();
+        let replies = after.legal_moves();
+        assert!(!replies.is_empty(), "must not be stalemate");
+        for reply in replies {
+            let mut next = after.clone();
+            next.play(reply).unwrap();
+            assert!(
+                next.legal_moves()
+                    .into_iter()
+                    .any(|m| next.is_winning_move(m)),
+                "reply {} must allow mate in 1",
+                after.to_uci(reply)
+            );
+        }
+    }
 }

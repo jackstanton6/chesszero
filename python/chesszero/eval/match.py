@@ -6,11 +6,13 @@ noise, temperature 0 after the opening, a fixed simulation budget for both sides
 are written as PGN (we write PGN ourselves; python-chess is GPL and must not be a
 dependency).
 
-Implementation: ``SelfPlayManager``s in match mode (``paired_openings``, ``max_games``),
-pipelined like self-play (``chesszero.inference.pipelined``). Model A plays white in
-even-numbered games, black in odd ones. Each batch is split by ``batch_roots()``: the
-player to move at a game's *root* owns that whole search, so its network evaluates every
-leaf of it. Per-manager game indices are offset so they stay unique (and keep parity).
+Performance notes:
+- Uses ``p_full=0.0`` (with ``sims_fast=sims``) so Rust never constructs or converts
+  tens of thousands of unused ``TrainingSample`` objects per match.
+- Accepts optional pre-built ``nets=(net_a, net_b)`` so repeated gating/ladder matches
+  update weights in place without recompiling ``torch.compile`` graphs.
+- Tracks pentanomial opening-pair counts ``(ll, dl, dd_wl, wd, ww)`` for tighter
+  paired-opening confidence intervals.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import torch
 
 from chesszero import _core
 from chesszero.constants import POLICY_SIZE
-from chesszero.eval.elo import score
+from chesszero.eval.elo import pentanomial_stderr, score, score_stderr
 from chesszero.inference import PIPELINE_DEPTH, InferenceNet, Pending, pipelined
 from chesszero.model.base import ChessNet
 from chesszero.selfplay.driver import game_to_pgn
@@ -43,6 +45,8 @@ class MatchResult:
     white_wins: int = 0
     black_wins: int = 0
     rounds: int = 0
+    # Pentanomial counts over colour-swapped opening pairs: (LL, DL, DD/WL, WD, WW).
+    pentanomial: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
     # Set when a round-based match stopped early: the verdict decide() returned.
     decided_early: bool | None = None
 
@@ -53,6 +57,12 @@ class MatchResult:
     @property
     def score(self) -> float:
         return score(self.wins, self.draws, self.losses)
+
+    @property
+    def stderr(self) -> float:
+        if sum(self.pentanomial) > 0:
+            return pentanomial_stderr(self.pentanomial)
+        return score_stderr(self.wins, self.draws, self.losses)
 
 
 class _SplitPending:
@@ -68,6 +78,15 @@ class _SplitPending:
             if pending is not None:
                 policy[mask], wdl[mask] = pending.wait()
         return policy, wdl
+
+
+def _game_points_for_a(g: dict[str, Any]) -> int:
+    """Points for A in half-points: 2 = win, 1 = draw, 0 = loss."""
+    a_white = g["game_index"] % 2 == 0
+    r = g["result_str"]
+    if r == "1/2-1/2":
+        return 1
+    return 2 if (r == "1-0") == a_white else 0
 
 
 def _play_round(
@@ -88,13 +107,19 @@ def _play_round(
     with ``game_index`` made unique (``index_offset`` + per-manager offset, parity kept:
     A is white in even games)."""
     per_manager = games // PIPELINE_DEPTH
+    match_search = {
+        **(search or {}),
+        "dirichlet_epsilon": 0.0,
+        "forced_playout_k": 0.0,
+        "policy_target_pruning": False,
+    }
     managers = [
         _core.SelfPlayManager(
             (seed + 7919 * j) % 2**63,
             concurrent_games=min(in_flight, per_manager),
             sims_full=sims,
             sims_fast=sims,
-            p_full=1.0,
+            p_full=0.0,  # matches don't train: skip building unused TrainingSamples
             temperature_plies=0,
             random_opening_plies=opening_plies,
             random_opening_min_plies=opening_plies,
@@ -104,7 +129,7 @@ def _play_round(
             max_plies=max_plies,
             resign_enabled=False,
             tree_reuse=False,  # the subtree after a move was built by the other net
-            **{**(search or {}), "dirichlet_epsilon": 0.0},
+            **match_search,
         )
         for j in range(PIPELINE_DEPTH)
     ]
@@ -143,6 +168,7 @@ def play_match(
     device: torch.device | str = "cpu",
     dtype: torch.dtype | None = torch.bfloat16,
     compile: bool = False,
+    fp8: bool = False,
     opening_plies: int = 8,
     max_plies: int = 450,
     concurrency: int = 2048,
@@ -152,32 +178,31 @@ def play_match(
     name_b: str = "B",
     round_games: int = 0,
     decide: Callable[[int, int, int], bool | None] | None = None,
+    decide_result: Callable[[MatchResult], bool | None] | None = None,
+    nets: tuple[InferenceNet, InferenceNet] | None = None,
 ) -> MatchResult:
     """Play up to ``games`` games between two models (rounded up to a multiple of 4:
     pairs of colour-swapped games, split over the pipelined managers). Result is A's view.
 
-    With ``round_games`` > 0 the match is played in rounds of that many games, and after
-    each complete round ``decide(wins, draws, losses)`` may end it early by returning
-    True/False (see ``eval.gating.decide_early``). The compiled inference copies are
-    built once and reused by every round.
-
-    ``search`` holds extra ``SearchConfig`` settings (e.g. ``cpuct_init``); Dirichlet
-    noise is always off. ``dtype``/``compile`` configure the inference copies (see
-    ``chesszero.inference``).
+    Pass pre-built ``nets=(net_a, net_b)`` to reuse compiled inference copies across
+    multiple matches (weights are updated in place with ``load_weights``).
     """
     step = 2 * PIPELINE_DEPTH
     games = -(-games // step) * step
     round_size = games if round_games <= 0 else -(-min(round_games, games) // step) * step
     in_flight = -(-concurrency // PIPELINE_DEPTH)
-    # No new games start in a match, so as games finish the batches would shrink and the
-    # last long games would crawl along in lock-step. target_batch makes each search
-    # contribute several leaves instead (up to max_leaves_per_tree).
     target_batch = in_flight
     max_batch = target_batch + min(in_flight, round_size // PIPELINE_DEPTH)
-    net_a = InferenceNet(model_a, device, dtype, max_batch=max_batch, compile=compile)
-    net_b = InferenceNet(model_b, device, dtype, max_batch=max_batch, compile=compile)
+    if nets is not None:
+        net_a, net_b = nets
+        net_a.load_weights(model_a)
+        net_b.load_weights(model_b)
+    else:
+        net_a = InferenceNet(model_a, device, dtype, max_batch=max_batch, compile=compile, fp8=fp8)
+        net_b = InferenceNet(model_b, device, dtype, max_batch=max_batch, compile=compile, fp8=fp8)
 
     result = MatchResult(0, 0, 0, pgn_path)
+    penta = [0, 0, 0, 0, 0]
     finished: list[dict[str, Any]] = []
     played = 0
     while played < games:
@@ -197,20 +222,30 @@ def play_match(
         )
         played += size
         result.rounds += 1
+        pair_pts: dict[int, int] = {}
         for g in round_games_list:
-            a_white = g["game_index"] % 2 == 0
+            pts = _game_points_for_a(g)
             r = g["result_str"]
-            if r == "1/2-1/2":
-                result.draws += 1
-            elif (r == "1-0") == a_white:
+            if pts == 2:
                 result.wins += 1
+            elif pts == 1:
+                result.draws += 1
             else:
                 result.losses += 1
             result.white_wins += r == "1-0"
             result.black_wins += r == "0-1"
+            pair_id = g["game_index"] // 2
+            pair_pts[pair_id] = pair_pts.get(pair_id, 0) + pts
+        for total_half_pts in pair_pts.values():
+            penta[total_half_pts] += 1
+        result.pentanomial = (penta[0], penta[1], penta[2], penta[3], penta[4])
         finished.extend(round_games_list)
-        if decide is not None and played < games:
-            verdict = decide(result.wins, result.draws, result.losses)
+        if played < games:
+            verdict = None
+            if decide_result is not None:
+                verdict = decide_result(result)
+            elif decide is not None:
+                verdict = decide(result.wins, result.draws, result.losses)
             if verdict is not None:
                 result.decided_early = verdict
                 break

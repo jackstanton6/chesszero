@@ -73,6 +73,63 @@ def test_transformer_overfits_one_batch() -> None:
     assert loss.item() < 0.1, loss.item()
 
 
+@pytest.mark.phase(2)
+def test_transformer_with_smolgen_and_aux_heads() -> None:
+    cfg = ModelCfg(
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        ffn_dim=64,
+        smolgen=True,
+        smolgen_compress=8,
+        smolgen_hidden=16,
+        moves_left_head=True,
+        aux_root_wdl_head=True,
+        value_hidden=16,
+    )
+    model = build_model(cfg)
+    x = torch.zeros(3, NUM_PLANES, 8, 8)
+    model.train()
+    out_train = model(x)
+    assert out_train.policy.shape == (3, POLICY_SIZE)
+    assert out_train.wdl.shape == (3, 3)
+    assert out_train.moves_left is not None and out_train.moves_left.shape == (3,)
+    assert out_train.aux_root_wdl is not None and out_train.aux_root_wdl.shape == (3, 3)
+    # Auxiliary head is skipped in eval mode (zero inference overhead).
+    model.eval()
+    out_eval = model(x)
+    assert out_eval.aux_root_wdl is None
+    # Zero-initialized heads produce exact neutral logits at initialization.
+    torch.testing.assert_close(out_eval.policy, torch.zeros_like(out_eval.policy))
+    torch.testing.assert_close(out_eval.wdl, torch.zeros_like(out_eval.wdl))
+
+
+@pytest.mark.phase(3)
+def test_resnet_shapes_and_neutral_init() -> None:
+    cfg = ModelCfg(
+        arch="resnet",
+        resnet_blocks=2,
+        resnet_filters=32,
+        resnet_se_channels=8,
+        value_hidden=16,
+        moves_left_head=True,
+        aux_root_wdl_head=True,
+    )
+    model = build_model(cfg)
+    x = torch.zeros(4, NUM_PLANES, 8, 8)
+    model.train()
+    out = model(x)
+    assert out.policy.shape == (4, POLICY_SIZE)
+    assert out.wdl.shape == (4, 3)
+    assert out.moves_left is not None and out.moves_left.shape == (4,)
+    assert out.aux_root_wdl is not None and out.aux_root_wdl.shape == (4, 3)
+    model.eval()
+    out_eval = model(x)
+    assert out_eval.aux_root_wdl is None
+    torch.testing.assert_close(out_eval.policy, torch.zeros_like(out_eval.policy))
+    torch.testing.assert_close(out_eval.wdl, torch.zeros_like(out_eval.wdl))
+
+
 @pytest.mark.phase(4)
 def test_resnet_shapes() -> None:
     _check_shapes("resnet", resnet_blocks=2, resnet_filters=32)

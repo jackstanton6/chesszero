@@ -225,21 +225,6 @@ impl GameSlot {
             root.wdl_sum[0] / v,
         ];
 
-        if self.full_search {
-            let visits = self.search.root_visits();
-            let total = visits.iter().map(|&(_, n)| n).sum::<u32>().max(1) as f32;
-            self.samples.push(TrainingSample {
-                position: EncodedPosition::from_position(&pos),
-                policy: visits
-                    .iter()
-                    .map(|&(mv, n)| (policy_index(&pos, mv) as u16, n as f32 / total))
-                    .collect(),
-                result: 0,
-                root_wdl,
-                plies_left: self.moves_uci.len() as u16, // ply number for now
-            });
-        }
-
         if cfg.resign_enabled {
             let streak = &mut self.low_q_streak[us as usize];
             *streak = if root_wdl[0] - root_wdl[2] < cfg.resign_threshold {
@@ -256,13 +241,35 @@ impl GameSlot {
             }
         }
 
+        if self.full_search {
+            let policy = self.search.root_policy_target();
+            self.samples.push(TrainingSample {
+                position: EncodedPosition::from_position(&pos),
+                policy: policy
+                    .iter()
+                    .map(|&(mv, p)| (policy_index(&pos, mv) as u16, p))
+                    .collect(),
+                result: 0,
+                root_wdl,
+                plies_left: self.moves_uci.len() as u16, // ply number for now
+            });
+        }
+
         let ply = self.moves_uci.len() as u32;
-        let temperature = if ply < cfg.temperature_plies {
-            cfg.temperature
+        let temperature = if ply < cfg.temperature_plies && cfg.temperature_plies > 0 {
+            let frac = ply as f32 / cfg.temperature_plies as f32;
+            (cfg.temperature + frac * (cfg.temperature_end - cfg.temperature)).max(0.0)
         } else {
             0.0
         };
-        let mv = self.search.choose_move(temperature, &mut self.rng);
+        let q_cutoff = if ply >= 6 {
+            cfg.temperature_q_cutoff
+        } else {
+            0.0
+        };
+        let mv = self
+            .search
+            .choose_move_with_q_cutoff(temperature, q_cutoff, &mut self.rng);
         self.moves_uci.push(pos.to_uci(mv));
         self.moves_san.push(pos.to_san(mv));
         let mut next = pos;

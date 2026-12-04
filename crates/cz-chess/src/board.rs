@@ -41,12 +41,64 @@ pub enum Outcome {
     Draw(DrawReason),
 }
 
-/// A position plus the hashes of every earlier position in the game.
+/// Inline-first repetition history since the last irreversible move (pawn push or
+/// capture). Most chess positions have `halfmove_clock <= 16`, so cloning a `Position`
+/// inside MCTS `select_leaf` avoids any heap allocation in the common case, spilling to
+/// a `Vec` only during long quiet sequences.
+#[derive(Debug, Clone)]
+enum RepHistory {
+    Inline { buf: [u64; 16], len: u8 },
+    Heap(Vec<u64>),
+}
+
+impl RepHistory {
+    fn new() -> Self {
+        Self::Inline {
+            buf: [0; 16],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+
+    fn push(&mut self, hash: u64) {
+        match self {
+            Self::Inline { buf, len } if (*len as usize) < buf.len() => {
+                buf[*len as usize] = hash;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(32);
+                v.extend_from_slice(&buf[..*len as usize]);
+                v.push(hash);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(hash),
+        }
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// A position plus the hashes of earlier positions since the last irreversible move.
 #[derive(Debug, Clone)]
 pub struct Position {
     board: Board,
-    /// [`repetition_key`]s of positions *before* the current one, oldest first.
-    history: Vec<u64>,
+    /// [`repetition_key`]s of positions *before* the current one since the last
+    /// irreversible move, oldest first.
+    history: RepHistory,
+    /// Total plies played since this `Position` was created.
+    ply: u32,
 }
 
 impl Position {
@@ -54,7 +106,8 @@ impl Position {
     pub fn startpos() -> Self {
         Self {
             board: Board::default(),
-            history: Vec::new(),
+            history: RepHistory::new(),
+            ply: 0,
         }
     }
 
@@ -65,7 +118,8 @@ impl Position {
             .map_err(|_| ChessError::InvalidFen(fen.to_string()))?;
         Ok(Self {
             board,
-            history: Vec::new(),
+            history: RepHistory::new(),
+            ply: 0,
         })
     }
 
@@ -85,7 +139,7 @@ impl Position {
 
     /// Number of plies played since this `Position` was created.
     pub fn ply(&self) -> usize {
-        self.history.len()
+        self.ply as usize
     }
 
     /// All legal moves (cozy-chess castling convention: king-takes-rook).
@@ -104,7 +158,14 @@ impl Position {
         self.board
             .try_play(mv)
             .map_err(|_| ChessError::IllegalMove(format!("{mv}")))?;
-        self.history.push(before);
+        self.ply += 1;
+        // Pawn moves and captures reset halfmove_clock to 0 and are irreversible:
+        // no earlier position can ever recur.
+        if self.board.halfmove_clock() == 0 {
+            self.history.clear();
+        } else {
+            self.history.push(before);
+        }
         Ok(())
     }
 
@@ -116,10 +177,13 @@ impl Position {
     /// move, i.e. within the last `halfmove_clock` plies) can repeat, and only every
     /// second one has the same side to move, so that is all we scan.
     pub fn repetitions(&self) -> u8 {
+        let slice = self.history.as_slice();
+        let window = (self.board.halfmove_clock() as usize).min(slice.len());
+        if window < 2 {
+            return 0;
+        }
         let key = repetition_key(&self.board);
-        let window = (self.board.halfmove_clock() as usize).min(self.history.len());
-        let count = self
-            .history
+        let count = slice
             .iter()
             .rev()
             .take(window)
@@ -188,14 +252,13 @@ impl Position {
                 }
             } else {
                 san.push_str(&piece.to_string().to_uppercase());
-                let rivals: Vec<Square> = self
-                    .legal_moves()
-                    .into_iter()
-                    .filter(|m| {
-                        m.to == mv.to && m.from != mv.from && board.piece_on(m.from) == Some(piece)
-                    })
-                    .map(|m| m.from)
-                    .collect();
+                let mut rivals = Vec::new();
+                board.generate_moves_for(board.colored_pieces(us, piece), |piece_moves| {
+                    if piece_moves.from != mv.from && piece_moves.to.has(mv.to) {
+                        rivals.push(piece_moves.from);
+                    }
+                    false
+                });
                 if !rivals.is_empty() {
                     let file_unique = rivals.iter().all(|s| s.file() != mv.from.file());
                     let rank_unique = rivals.iter().all(|s| s.rank() != mv.from.rank());
@@ -218,10 +281,10 @@ impl Position {
             }
         }
 
-        let mut after = self.clone();
-        after.play(mv).expect("to_san needs a legal move");
-        if !after.board.checkers().is_empty() {
-            let mated = matches!(after.outcome(), Some(Outcome::Decisive { .. }));
+        let mut after = self.board.clone();
+        after.play(mv);
+        if !after.checkers().is_empty() {
+            let mated = !after.generate_moves(|_| true);
             san.push(if mated { '#' } else { '+' });
         }
         san

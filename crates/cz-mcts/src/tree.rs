@@ -10,6 +10,18 @@
 /// Index of a node inside [`Tree::nodes`].
 pub type NodeId = u32;
 
+/// Proven game-theoretic outcome of a node, from the perspective of the player who
+/// moved *into* the node (matching [`Node::wdl_sum`]). Propagated upward by the MCTS
+/// solver: a node is a proven loss if any child is a proven win, and a proven win if
+/// every child is a proven loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Proven {
+    #[default]
+    Unknown,
+    Win,
+    Loss,
+}
+
 /// One edge+node of the tree (AlphaZero stores statistics on edges; with one node per
 /// edge they are the same thing).
 #[derive(Debug, Clone)]
@@ -35,6 +47,8 @@ pub struct Node<M> {
     /// The move into this node wins on the spot (e.g. checkmate): a proven win for the
     /// parent's side to move. Set when the parent is expanded.
     pub wins_now: bool,
+    /// Certainty-propagated outcome (mate-in-N solver), from the mover-into-node view.
+    pub proven: Proven,
 }
 
 impl<M> Node<M> {
@@ -51,6 +65,7 @@ impl<M> Node<M> {
             expanded: false,
             terminal: false,
             wins_now: false,
+            proven: Proven::Unknown,
         }
     }
 
