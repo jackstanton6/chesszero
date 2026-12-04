@@ -41,7 +41,10 @@ class ModelCfg:
     rel_pos_bias: bool = True  # learned 2D (d_rank, d_file) attention bias
     smolgen: bool = False  # Leela-style dynamic position-dependent attention bias
     smolgen_compress: int = 32
-    smolgen_hidden: int = 256
+    smolgen_hidden: int = 256  # width of the global board summary
+    # Per-head size fed to the shared (gen -> 64x64) projection; None = smolgen_hidden.
+    # It sets most of smolgen's parameters: n_layers * hidden * n_heads * gen.
+    smolgen_gen_size: int | None = None
     qk_norm: bool = True  # RMSNorm on Q and K per head (prevents attention logit spikes)
     swiglu: bool = True  # SwiGLU FFN instead of GELU FFN
     rms_norm: bool = True  # RMSNorm instead of LayerNorm
@@ -102,7 +105,7 @@ class SelfPlayCfg:
     temperature: float = 1.0
     temperature_end: float = 1.0  # decays linearly from temperature -> temperature_end
     temperature_plies: int = 30
-    temperature_q_cutoff: float = 0.0  # filter blunders (Q < max_Q - cutoff) from ply 6+
+    temperature_q_cutoff: float = 0.0  # from ply 6: skip moves with Q < Q(most-visited) - cutoff
     random_opening_plies: int = 4
     max_plies: int = 450
     policy_softmax_temp: float = 1.0

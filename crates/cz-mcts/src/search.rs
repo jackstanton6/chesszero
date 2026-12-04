@@ -487,7 +487,7 @@ impl<G: Game> Search<G> {
     }
 
     /// Like [`Search::choose_move`], optionally filtering out moves whose mean value `Q`
-    /// trails the best visited move by more than `q_cutoff` during temperature sampling
+    /// trails the most-visited move's Q by more than `q_cutoff` during temperature sampling
     /// (prevents sampling tactical blunders in the middlegame while keeping opening
     /// diversity). `q_cutoff <= 0` disables filtering.
     pub fn choose_move_with_q_cutoff(
@@ -536,26 +536,30 @@ impl<G: Game> Search<G> {
         if temperature <= 0.0 {
             return best();
         }
-        // Optional Q-drop filter: keep moves within `q_cutoff` of the best visited Q.
-        let eligible: Vec<&Node<G::Move>> = if q_cutoff > 0.0 {
-            let max_q = children
-                .iter()
-                .filter_map(|c| c.q())
-                .fold(f32::NEG_INFINITY, f32::max);
-            if max_q.is_finite() {
-                let kept: Vec<&Node<G::Move>> = children
-                    .iter()
-                    .copied()
-                    .filter(|c| {
-                        c.visits > 0 && c.q().unwrap_or(f32::NEG_INFINITY) >= max_q - q_cutoff
-                    })
-                    .collect();
-                if kept.is_empty() { children } else { kept }
-            } else {
+        // Optional Q-drop filter (Lc0's temperature value cutoff): keep moves whose Q is
+        // within `q_cutoff` of the *most-visited* move's Q. Measuring from the highest Q
+        // instead would let a move with 2-3 visits and a lucky, optimistic value filter
+        // out the well-searched best move and then be played almost every time.
+        let eligible: Vec<&Node<G::Move>> = match (q_cutoff > 0.0)
+            .then(|| {
                 children
-            }
-        } else {
-            children
+                    .iter()
+                    .max_by(|a, b| {
+                        a.visits
+                            .cmp(&b.visits)
+                            .then(a.prior.total_cmp(&b.prior))
+                            .then(std::cmp::Ordering::Greater)
+                    })
+                    .and_then(|c| c.q())
+            })
+            .flatten()
+        {
+            Some(ref_q) => children
+                .iter()
+                .copied()
+                .filter(|c| c.q().is_some_and(|q| q >= ref_q - q_cutoff))
+                .collect(),
+            None => children,
         };
         // visits^(1/T), computed relative to the max in log space so it cannot overflow
         // even at small T.
@@ -896,5 +900,26 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(search.choose_move_with_q_cutoff(1.0, 0.15, &mut r), 0);
         }
+    }
+
+    #[test]
+    fn phase4_q_cutoff_is_measured_from_the_most_visited_move() {
+        // Move 0: 300 visits, Q = +0.10. Move 1: 3 visits with a lucky Q = +0.30.
+        // Measuring from the highest Q would drop move 0 and play move 1 every time.
+        let mut search = expanded_root();
+        let ids: Vec<NodeId> = search.tree.children(0).collect();
+        search.tree.nodes[ids[0] as usize].visits = 300;
+        search.tree.nodes[ids[0] as usize].wdl_sum = [90.0, 180.0, 60.0];
+        search.tree.nodes[ids[1] as usize].visits = 3;
+        search.tree.nodes[ids[1] as usize].wdl_sum = [0.9, 1.8, 0.3];
+        let mut r = rng();
+        let mut counts = [0u32; 3];
+        for _ in 0..1000 {
+            counts[search.choose_move_with_q_cutoff(1.0, 0.15, &mut r) as usize] += 1;
+        }
+        assert!(
+            counts[0] > 950,
+            "the well-searched move stays playable: {counts:?}"
+        );
     }
 }

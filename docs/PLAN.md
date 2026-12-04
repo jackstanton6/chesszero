@@ -347,13 +347,20 @@ Then compare:
   the stalled net, switch architecture and continue with the same data.
 
 ### Tasks
-- [ ] Implement the ResNet (`test_resnet_shapes`), ladder, Ordo wrapper, UCI client and anchor.
+- [x] Implement the ResNet (`test_resnet_shapes`), ladder, Ordo wrapper and UCI client.
+- [ ] Wire the Stockfish anchor (`AnchorCfg` and `eval/uci.py` exist; nothing calls them yet).
 - [ ] Bake-off and decision (write it up in the JOURNAL with numbers).
 - [ ] Long run: weekly ladder review; LR drop ×0.3 when the ladder flattens; switch gating
       to `latest` if the rejection rule in ARCHITECTURE §12 fires.
 - [ ] Anchor every ~30 generations: 200 games vs Stockfish `UCI_Elo` 1500/1800/2100 at fixed
       settings.
 - [ ] Back up `checkpoints/` (weights only) weekly to a second disk.
+
+### Results so far
+| Date | What | Number |
+|---|---|---|
+| 2026-12-04 | `small` (Phase 4 net, smolgen 128 × 64, 11.1 M params) self-play throughput, batch 512 | 40.9k evals/s, GPU 100% busy (Phase 3 net: 51–54k); details in FEASIBILITY §2 |
+| 2026-12-04 | Pre-Phase-4 checkpoints (`tiny-v1`, first `small-v1`) | refused (`arch_version` 1); restart under a new `run.name` |
 
 ### You will learn
 How RL training really behaves (plateaus, collapses, recoveries), experiment discipline, and

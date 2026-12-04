@@ -28,6 +28,7 @@ in Phase 3).
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -92,22 +93,47 @@ class ChunkArrays:
             raise ValueError("policy_index out of range")
         if not np.isin(self.result, (-1, 0, 1)).all():
             raise ValueError("result must be -1, 0 or +1")
+        # A NaN from a diverged network would otherwise reach training silently and
+        # turn the next checkpoint's weights into NaN.
+        if not (np.isfinite(self.policy_prob).all() and np.isfinite(self.root_wdl).all()):
+            raise ValueError("policy_prob and root_wdl must be finite (NaN/inf found)")
+
+
+_CHUNK_NAME = re.compile(r"chunk_(\d{6})\.npz")
+
+
+def chunk_index(path: str | Path) -> int | None:
+    """``K`` for a committed chunk file named exactly ``chunk_KKKKKK.npz``, else None
+    (temp files and other leftovers are not chunks)."""
+    m = _CHUNK_NAME.fullmatch(Path(path).name)
+    return int(m.group(1)) if m else None
+
+
+def list_generation_chunks(gen_dir: str | Path) -> list[Path]:
+    """Committed chunks of one generation directory, in chunk order."""
+    found = [(chunk_index(p), p) for p in Path(gen_dir).glob("chunk_*.npz")]
+    return [p for k, p in sorted((k, p) for k, p in found if k is not None)]
 
 
 def write_chunk(path: str | Path, chunk: ChunkArrays, generation: int) -> None:
     """Validate and write ``chunk`` atomically (temp file + rename), so a crash or
-    Ctrl-C never leaves a half-written chunk that training would later read."""
+    Ctrl-C never leaves a half-written chunk that training would later read.
+
+    The temp file is ``chunk_K.npz.tmp``: it must not match ``chunk_*.npz``, or a crash
+    mid-write would leave a file that resume and training mistake for a chunk. NumPy
+    appends ``.npz`` to file *names*, so it writes through an open file handle."""
     chunk.validate()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.stem + ".tmp.npz")
+    tmp = path.with_name(path.name + ".tmp")
     arrays = {f.name: getattr(chunk, f.name) for f in fields(chunk)}
-    np.savez_compressed(
-        tmp,
-        **arrays,
-        format_version=np.array([DATA_FORMAT_VERSION], dtype=np.uint16),
-        generation=np.array([generation], dtype=np.uint32),
-    )
+    with open(tmp, "wb") as f:
+        np.savez_compressed(
+            f,
+            **arrays,
+            format_version=np.array([DATA_FORMAT_VERSION], dtype=np.uint16),
+            generation=np.array([generation], dtype=np.uint32),
+        )
     os.replace(tmp, path)
 
 

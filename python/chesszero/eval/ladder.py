@@ -25,6 +25,7 @@ import torch
 from chesszero.config import Config
 from chesszero.eval.match import play_match
 from chesszero.inference import PIPELINE_DEPTH, InferenceNet
+from chesszero.loop import search_settings
 from chesszero.selfplay.driver import inference_dtype
 from chesszero.train.checkpoint import load_checkpoint, load_metas
 
@@ -168,19 +169,7 @@ def run_ladder(cfg: Config, run_dir: Path) -> dict[str, Any]:
     played = _played_pairs(pgn_path)
     device = torch.device(cfg.run.device)
     dtype = inference_dtype(cfg, device)
-    root_fpu = (
-        cfg.search.fpu_reduction
-        if cfg.gating.root_fpu_reduction is None
-        else cfg.gating.root_fpu_reduction
-    )
-    search_kw = {
-        "cpuct_init": cfg.search.cpuct_init,
-        "cpuct_base": cfg.search.cpuct_base,
-        "fpu_reduction": cfg.search.fpu_reduction,
-        "root_fpu_reduction": root_fpu,
-        "dynamic_fpu": cfg.search.dynamic_fpu,
-        "max_leaves_per_tree": cfg.search.max_leaves_per_tree,
-    }
+    search_kw = search_settings(cfg, for_match=True)  # same settings as gating
 
     # Build one reusable compiled pair of InferenceNets across all ladder matches.
     pair_step = 2 * PIPELINE_DEPTH

@@ -212,9 +212,11 @@ help. CUDA graphs (`torch.compile(mode="reduce-overhead")`) were tried too: +5% 
 | `SelfPlayManager(seed, **settings)` | class | any `SelfPlayConfig` (`concurrent_games`, `sims_full`, `sims_fast`, `p_full`, `temperature`, `temperature_end`, `temperature_plies`, `temperature_q_cutoff`, `random_opening_plies`, `random_opening_min_plies`, `paired_openings`, `max_games`, `target_batch`, `max_plies`, `tree_reuse`, `policy_softmax_temp`, `resign_*`) or `SearchConfig` (`cpuct_*`, `fpu_reduction`, `root_fpu_reduction`, `dynamic_fpu`, `dirichlet_*`, `dynamic_dirichlet_alpha`, `forced_playout_k`, `policy_target_pruning`, `max_leaves_per_tree`) field by name; unknown names raise |
 | `.prepare_batch()` | `-> (ndarray[uint64] (n,12), ndarray[uint8] (n,4))` | compact leaves (one per active game, more with `target_batch`); `n == 0` once a `max_games` manager is done; GIL released, all cores |
 | `.batch_roots()` | `-> list[(game_index, white_to_move)]` | who owns each leaf's search (matches split batches by it) |
-| `.apply_batch(policy_logits, wdl_logits)` | `(n,1858) f32, (n,3) f32` | C-contiguous float32 |
+| `.apply_batch(policy_logits, wdl_logits)` | `(n,1858) f32, (n,3) f32` | C-contiguous float32; `n` must match the last `prepare_batch` (checked, `ValueError`) |
+| `.set_resign(enabled, threshold)` | `-> None` | resignation settings between generations, from the next move on; resets live games' low-value streaks |
+| `.num_slots`, `.active_games` | properties `-> int` | game slots, and slots with a game in progress (below `num_slots` only with `max_games`) |
 | `.drain_finished()` | `-> list[dict]` | each dict holds the arrays of §13.1 for one game, plus `moves_uci`, `moves_san`, `result_str`, `termination`, `resigned`, `resign_disabled`, `would_have_resigned`, `random_opening_plies`, `game_index`, `fresh_sims`, `searches` |
-| `PositionSearch(fens, sims, **search)` | class | one noise-free search per FEN; `prepare_batch` (compact) / `apply_batch` / `results()` (best move, visits, q) |
+| `PositionSearch(fens, sims, policy_softmax_temp=1.0, **search)` | class | one noise-free search per FEN; `prepare_batch` (compact) / `apply_batch` / `results()` (best move, visits, q) |
 
 Rules: no Python call per node; numpy arrays in and out; panics in Rust surface as Python
 exceptions (PyO3 converts them), so a `todo!()` fails loudly instead of corrupting data.
@@ -340,11 +342,13 @@ planes (B,22,8,8) → tokens (B,64,22) → Linear(22,d) + pos-emb(64,d)
 | Size | d | layers | heads | FFN | Params (≈) | FLOPs/position (≈) |
 |---|---|---|---|---|---|---|
 | tiny | 128 | 6 | 4 | 256 | 1.1 M | 0.11 GFLOP |
-| **small (v1 default)** | 256 | 10 | 8 | 512 | 5.7 M | 0.71 GFLOP |
-| medium | 384 | 12 | 12 | 768 | 15 M | 1.9 GFLOP |
+| **small (v1 default)** | 256 | 10 | 8 | 512 | 5.7 M (Phase 4: 11.1 M) | 0.71 GFLOP |
+| medium | 384 | 12 | 12 | 768 | 15 M (Phase 4: 23.7 M) | 1.9 GFLOP |
 
 (Parameter counts: 4d² attention + 2·d·f FFN per layer, plus heads. FLOPs = 2 × trunk
-weights × 64 tokens + attention. These are estimates; `model.num_parameters()` is the truth.)
+weights × 64 tokens + attention. These are estimates; `model.num_parameters()` is the truth.
+The Phase 4 figures are counted from `configs/*.yaml` with SwiGLU, the input MLP, the extra
+heads and smolgen 128 × 64; smolgen is 3.6 M of `small`'s 11.1 M. Throughput: FEASIBILITY §2.)
 
 Optional improvements, only after the baseline works: Leela's *smolgen* (dynamic,
 position-dependent attention bias), relative position encodings, Mish activation.
@@ -452,7 +456,7 @@ optional experiment.
 | P1 | **Temperature schedule** | Sample moves early (diverse openings), then play the best move (accurate results) | τ = 1 for 30 plies, then 0 |
 | P1 | **Dirichlet root noise** | Makes the search try moves the network dismisses, so it can discover they are good | α = 0.3, ε = 0.25 |
 | P1 | **Max game length** | Stops games that shuffle forever; adjudicated as a draw | 450 plies |
-| P1 | **Resignation + disabled fraction** | End hopeless games early (often 20–40% of plies saved). 10% of games never resign; if those show that resigning would have been wrong in > 5% of cases (at least 20 checks), the threshold moves halfway to −1 (−0.9 → −0.95 → −0.975; never back up). The current threshold lives in `state.json`. | enabled from gen 10, threshold Q < −0.9 twice, 10% disabled |
+| P1 | **Resignation + disabled fraction** | End hopeless games early (often 20–40% of plies saved). 10% of games never resign; if those show that resigning would have been wrong in > 5% of cases (at least 20 checks), the threshold moves halfway to −1 (−0.9 → −0.95 → −0.975). Once false positives stay below 1% over at least 100 checks it relaxes 25% of the way back toward the configured value (`resign.relax_*`), so an early strict threshold does not handicap the whole run. The current threshold lives in `state.json`. | enabled from gen 10, threshold Q < −0.9 twice, 10% disabled |
 | P2 | **Playout cap randomisation** (KataGo) | 25% of moves get a full 400-simulation search (recorded, noisy); 75% get a fast 80-simulation search (not recorded). About 2.5× fewer simulations per game, with the same number of good training targets per unit of compute. | p = 0.25, 400 / 80 |
 | P2 | **Random opening plies** | 0–4 uniformly random moves at game start, for diversity without human books. Counters draw collapse. | 0..=4 |
 | P3 | **Gumbel AlphaZero** | Policy improvement that stays valid at 16–64 simulations (see §9) | off |
@@ -496,6 +500,12 @@ entirely above the bar (promote) or entirely below it (reject); otherwise it pla
 `gating.games`, where the usual rule decides. Close calls are judged exactly as before; only
 lopsided matches get shorter, which is most of them early in a run (`small-v1` gen 1 scored
 80%: decided after 100 of 400 games). Matches never reuse search trees.
+
+**Regression rollback.** A rejected candidate is still trained further (AlphaGo Zero), but
+one scoring below `gating.regression_floor` (45%) has regressed, usually from a bad step
+rather than noise. The next train stage then starts again from the best net's weights and
+optimiser state (`state.json` `"train_from"`; `meta.json` of the result records
+`"rolled_back_from"`), and `gating/rollback` is logged.
 
 Matches: no noise, τ = 0 after exactly `gating.opening_plies` (8) seeded random plies, each
 opening played twice with colours swapped (`SelfPlayManager` in match mode; each batch is split
@@ -551,19 +561,25 @@ Alongside each chunk: `games_<K:06d>.pgn` with headers `[Generation]`, `[Sims]`,
 
 ```
 runs/<run>/checkpoints/gen_00042/
-  model.safetensors  fp32 weights
+  model.safetensors  fp32 weights (the EMA weights when train.ema_decay > 0)
   config.json        {"arch": "transformer", "d_model": 256, ..., "encoding_version": 1,
-                      "policy_map_version": 1, "num_planes": 22, "policy_size": 1858,
-                      "chesszero_version": "0.1.0"}
+                      "policy_map_version": 1, "arch_version": 2, "num_planes": 22,
+                      "policy_size": 1858, "chesszero_version": "0.1.0"}
   meta.json          {"generation": 42, "parent": 41, "games_total": 210000,
                       "samples_total": 6.7e6, "train_steps_total": 26000,
                       "gating": {"opponent": 41, "w": 130, "d": 190, "l": 80, "promoted": true},
                       "created": "2026-12-03T12:00:00Z"}
-  train_state.pt     {"optimizer": AdamW state, "step": int} (only the newest 3 kept)
+  train_state.pt     {"optimizer": AdamW state, "step": int, "raw_model", "ema_model"}
+                     (kept for the newest 3 generations and the current best)
 runs/<run>/state.json  {"generation": 42, "best_generation": 42, "stage": "selfplay"}
+                       (+ "train_from": B after a regression, until the next train stage)
 ```
 
 `meta.json` is written last, so a checkpoint directory without it is incomplete and ignored.
+`arch_version` (``chesszero.constants.ARCH_VERSION``) names the network layout: a checkpoint
+with another version (or none: pre-Phase-4 checkpoints are version 1) is refused with a
+clear error rather than loaded into the wrong layers. Bump it with any change that renames
+parameters or adds layers whose switch defaults to on.
 `state.json` stages: `selfplay` (best net plays `selfplay/gen_G`) → `train` (checkpoint G →
 G + 1 on the window) → `gate` (G + 1 vs best) → next generation. A crash repeats at most the
 current stage (self-play resumes chunk by chunk). The LR schedule is a function of

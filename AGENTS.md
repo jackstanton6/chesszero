@@ -36,8 +36,12 @@ Tests marked `@pytest.mark.phase(n)` (Python) or named `phase<n>_*` (Rust) belon
 - **Layouts are versioned.** Changing the board encoding, policy map or `.npz` chunk format
   means bumping `ENCODING_VERSION` / `POLICY_MAP_VERSION` / `DATA_FORMAT_VERSION`
   (Rust and `python/chesszero/constants.py`), or old data and checkpoints get misread.
-- **Checkpoints must stay loadable:** the transformer's parameter names match
-  `nn.TransformerEncoderLayer` on purpose; don't rename them.
+- **Checkpoints must stay loadable, or be refused clearly:** the transformer's parameter
+  names match `nn.TransformerEncoderLayer` on purpose; don't rename them. A change that
+  renames parameters or adds a layer whose `ModelCfg` switch defaults to on must bump
+  `ARCH_VERSION` (`python/chesszero/constants.py`), so old checkpoints fail with a clear
+  error instead of loading into the wrong layers. Pre-Phase-4 runs (`tiny-v1`, the first
+  `small-v1`) are version 1 and must be restarted under a new `run.name`.
 - **Licences:** MIT project. No GPL dependencies (e.g. python-chess, Leela's tables);
   we write PGN, the policy table and UCI handling ourselves.
 - **Measure before claiming speed-ups** (`scripts/bench_selfplay.py`), and record results

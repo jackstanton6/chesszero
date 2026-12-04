@@ -45,7 +45,7 @@ import torch
 
 from chesszero import _core
 from chesszero.config import Config
-from chesszero.data.format import ChunkArrays, write_chunk
+from chesszero.data.format import ChunkArrays, chunk_index, list_generation_chunks, write_chunk
 from chesszero.inference import PIPELINE_DEPTH, InferenceNet, pipelined
 from chesszero.model.base import ChessNet
 
@@ -212,8 +212,9 @@ def count_written_games(gen_dir: Path) -> tuple[int, int]:
     overwritten by the next write.
     """
     games, next_index = 0, 0
-    for chunk in sorted(gen_dir.glob("chunk_*.npz")):
-        k = int(chunk.stem.split("_")[1])
+    for chunk in list_generation_chunks(gen_dir):
+        k = chunk_index(chunk)
+        assert k is not None
         pgn = gen_dir / f"games_{k:06d}.pgn"
         games += pgn.read_text(encoding="utf-8").count("[Event ")
         next_index = max(next_index, k + 1)

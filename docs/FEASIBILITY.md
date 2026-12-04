@@ -71,6 +71,25 @@ Measured with `scripts/bench_selfplay.py` (random nets, after warm-up), per-mana
 then partly limited by the CPU side (Rust ~37% of wall time). The GPU budget assumption below
 (20 TFLOPS effective) was pessimistic: `small` reaches about 38.
 
+**Phase 4 network (measured 2026-12-04).** Phase 4 added RMSNorm, QK-norm, SwiGLU, a
+relative-position bias, an input MLP and Leela-style *smolgen* (a per-position attention
+bias computed in every layer). Same benchmark, `small`, batch 512, random nets; every row is
+100% GPU-busy, so evals/s compares the networks directly (the games/h and sims/move columns
+of these runs used the early-generation 200/40 budget and are not comparable):
+
+| `small` variant | Params | evals/s | vs Phase 3 net |
+|---|---|---|---|
+| Phase 3 net (no Phase 4 layers) | 5.7 M | 51–54k | — |
+| Phase 4, smolgen off | 7.5 M | 47.6k | −10% |
+| Phase 4, smolgen hidden 256 × per-head 256 (first version) | 19.2 M | 37.5k | −29% |
+| Phase 4, smolgen 256 × 64 | 14.4 M | 40.4k | −24% |
+| **Phase 4, smolgen 128 × 64 (`configs/small.yaml`)** | **11.1 M** | **40.9k** | **−23%** |
+
+Most of smolgen's cost is computing a 64 × 64 bias per head in every layer (and the float
+attention mask it needs), not its parameter count: shrinking it from 11.7 M to 3.6 M
+parameters gains only 9%. Whether smolgen earns its 14% (vs. off) in playing strength is an
+open Phase 4.6 experiment; Leela reports it as one of its larger gains per FLOP.
+
 ### Games per day
 
 Assumptions *(est.)*: average game 130 plies once play is sensible (early random-ish games

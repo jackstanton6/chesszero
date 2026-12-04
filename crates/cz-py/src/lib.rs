@@ -157,10 +157,13 @@ impl PySelfPlayManager {
         policy_logits: PyReadonlyArray2<'_, f32>,
         wdl_logits: PyReadonlyArray2<'_, f32>,
     ) -> PyResult<()> {
-        if policy_logits.shape()[1] != POLICY_SIZE || wdl_logits.shape()[1] != 3 {
-            return Err(PyValueError::new_err(
-                "expected shapes (n, 1858) and (n, 3)",
-            ));
+        // Check here, with the GIL held: a mismatch inside the parallel Rust code would
+        // panic mid-batch and leave the manager's pending leaves half applied.
+        let n = self.inner.batch_len();
+        if policy_logits.shape() != [n, POLICY_SIZE] || wdl_logits.shape() != [n, 3] {
+            return Err(PyValueError::new_err(format!(
+                "expected shapes ({n}, 1858) and ({n}, 3)"
+            )));
         }
         let (policy, wdl) = (policy_logits.as_slice()?, wdl_logits.as_slice()?);
         let inner = &mut self.inner;

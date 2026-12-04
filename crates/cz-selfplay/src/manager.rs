@@ -387,9 +387,16 @@ impl SelfPlayManager {
 
     /// Change resignation settings between generations (it switches on at a given
     /// generation and its threshold adapts). Applies from the next move of every game.
+    ///
+    /// Live games forget their low-value streaks: a streak counted under the old
+    /// threshold (or the old network) must not combine with one move under the new
+    /// settings into a resignation neither setting would have made.
     pub fn set_resign(&mut self, enabled: bool, threshold: f32) {
         self.config.resign_enabled = enabled;
         self.config.resign_threshold = threshold;
+        for slot in self.slots.iter_mut().flatten() {
+            slot.low_q_streak = [0; 2];
+        }
     }
 
     /// Collect leaves from every active game (one each, or more with `target_batch`) and
@@ -494,6 +501,11 @@ impl SelfPlayManager {
     /// Apply network outputs for the batch returned by the last `prepare_batch`, in the
     /// same order. `policy_logits` has `n * POLICY_SIZE` entries, `wdl_logits` `n * 3`.
     /// Runs on all cores.
+    /// Positions in the current batch (what `apply_batch` expects results for).
+    pub fn batch_len(&self) -> usize {
+        self.batch.len()
+    }
+
     pub fn apply_batch(&mut self, policy_logits: &[f32], wdl_logits: &[f32]) {
         let n = self.batch.len();
         assert_eq!(policy_logits.len(), n * POLICY_SIZE, "policy batch size");
@@ -573,6 +585,16 @@ mod tests {
         let mut m = SelfPlayManager::new(cfg, SearchConfig::default(), 42);
         assert_eq!(m.num_slots(), 8);
         assert!(m.drain_finished().is_empty());
+    }
+
+    #[test]
+    fn phase4_set_resign_resets_live_streaks() {
+        let mut m = SelfPlayManager::new(small_config(), SearchConfig::default(), 1);
+        for slot in m.slots.iter_mut().flatten() {
+            slot.low_q_streak = [1, 1];
+        }
+        m.set_resign(true, -0.95);
+        assert!(m.slots.iter().flatten().all(|s| s.low_q_streak == [0, 0]));
     }
 
     fn small_config() -> SelfPlayConfig {

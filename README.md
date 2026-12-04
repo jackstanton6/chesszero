@@ -128,7 +128,7 @@ chesszero match --config configs/tiny.yaml --a 10 --b 0 --games 200       # (Pha
 python scripts/mate_in_1.py --config configs/tiny.yaml --generation 10    # (Phase 2) search sanity check
 python scripts/bench_selfplay.py                                          # (Phase 3) throughput table
 chesszero loop --config configs/small.yaml                                # (Phase 4) the real run
-tensorboard --logdir runs/small-v1/tb                                     # (Phase 4) live graphs, incl. elo/best
+tensorboard --logdir runs/small-v2/tb                                     # (Phase 4) live graphs, incl. elo/best
 python scripts/elo_progress.py --config configs/small.yaml                # (Phase 4) Elo table + elo.svg
 ```
 

@@ -17,7 +17,7 @@ pub struct SelfPlayConfig {
     pub temperature: f32,
     pub temperature_end: f32,
     pub temperature_plies: u32,
-    /// Exclude moves whose root Q trails the best visited move by more than this when
+    /// Exclude moves whose root Q trails the most-visited move's Q by more than this when
     /// sampling with temperature > 0 (applied from ply 6 onward to preserve opening
     /// variety while preventing middlegame blunders). 0 disables filtering.
     pub temperature_q_cutoff: f32,

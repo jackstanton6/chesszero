@@ -4,11 +4,11 @@ Layout (docs/ARCHITECTURE.md, "Checkpoint format")::
 
     runs/<run>/checkpoints/gen_00042/
         model.safetensors   weights only (fp32), the long-lived artefact
-        config.json         ModelCfg + ENCODING_VERSION + POLICY_MAP_VERSION
+        config.json         ModelCfg + ENCODING_VERSION + POLICY_MAP_VERSION + ARCH_VERSION
         meta.json           generation, parent, games/samples seen, gating result,
                             created (ISO-8601 UTC, e.g. "2026-12-03T12:00:00Z")
-        train_state.pt      optimiser, step, RNG states (kept for the newest 3
-                            generations only)
+        train_state.pt      optimiser, step, raw/EMA weights (kept for the newest 3
+                            generations and the current best, for regression rollback)
     runs/<run>/state.json   {"generation": 42, "best_generation": 41, "stage": "train"}
 
 Every file is written to a temp name and renamed into place, so a crash (or a reboot
@@ -31,7 +31,13 @@ from safetensors.torch import load_file, save_file
 
 import chesszero
 from chesszero.config import ModelCfg
-from chesszero.constants import ENCODING_VERSION, NUM_PLANES, POLICY_MAP_VERSION, POLICY_SIZE
+from chesszero.constants import (
+    ARCH_VERSION,
+    ENCODING_VERSION,
+    NUM_PLANES,
+    POLICY_MAP_VERSION,
+    POLICY_SIZE,
+)
 from chesszero.model.base import ChessNet
 from chesszero.model.registry import build_model
 
@@ -84,6 +90,7 @@ def save_checkpoint(
     config = dataclasses.asdict(model.cfg) | {
         "encoding_version": ENCODING_VERSION,
         "policy_map_version": POLICY_MAP_VERSION,
+        "arch_version": ARCH_VERSION,
         "num_planes": NUM_PLANES,
         "policy_size": POLICY_SIZE,
         "chesszero_version": chesszero.__version__,
@@ -101,9 +108,15 @@ def save_checkpoint(
 
 
 def _prune_train_states(run_dir: Path) -> None:
+    """Keep the newest ``KEEP_TRAIN_STATES`` training states, plus the best net's: the
+    loop restarts training from it after a regression (see ``loop.py``)."""
+    state = read_state(run_dir) or {}
+    best = state.get("best_generation")
+    keep = generation_dir(run_dir, best) / "train_state.pt" if best is not None else None
     states = sorted((run_dir / "checkpoints").glob("gen_*/train_state.pt"))
     for old in states[:-KEEP_TRAIN_STATES]:
-        old.unlink()
+        if old != keep:
+            old.unlink()
 
 
 def update_meta(run_dir: Path, generation: int, **fields: Any) -> None:
@@ -130,6 +143,13 @@ def load_checkpoint(
     ):
         if config.get(key) != expected:
             raise ValueError(f"{d}: {key} {config.get(key)}, this code expects {expected}")
+    if config.get("arch_version", 1) != ARCH_VERSION:
+        raise ValueError(
+            f"{d}: model architecture version {config.get('arch_version', 1)}, this code "
+            f"builds version {ARCH_VERSION}. Checkpoints from before Phase 4 (new layers, "
+            "renamed policy/value heads) cannot be loaded: start a new run (new run.name) "
+            "instead of resuming this one."
+        )
     model_fields = {f.name for f in dataclasses.fields(ModelCfg)}
     model = build_model(ModelCfg(**{k: v for k, v in config.items() if k in model_fields}))
     model.load_state_dict(load_file(str(d / "model.safetensors")))
@@ -137,8 +157,15 @@ def load_checkpoint(
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
     train_state = None
     if with_train_state and (d / "train_state.pt").exists():
-        train_state = torch.load(d / "train_state.pt", map_location="cpu", weights_only=False)
+        # weights_only: tensors and plain containers only, no arbitrary pickled code.
+        train_state = torch.load(d / "train_state.pt", map_location="cpu", weights_only=True)
     return Checkpoint(generation=generation, model=model, meta=meta, train_state=train_state)
+
+
+def read_meta(run_dir: Path, generation: int) -> dict[str, Any]:
+    """``meta.json`` of one checkpoint."""
+    path = generation_dir(run_dir, generation) / "meta.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def load_metas(run_dir: Path) -> dict[int, dict[str, Any]]:

@@ -62,7 +62,9 @@ impl RepHistory {
     fn clear(&mut self) {
         match self {
             Self::Inline { len, .. } => *len = 0,
-            Self::Heap(v) => v.clear(),
+            // Back to the inline buffer: a cleared heap vector would keep every later
+            // `Position::clone` (one per MCTS simulation) allocating for the rest of the game.
+            Self::Heap(_) => *self = Self::new(),
         }
     }
 
@@ -391,6 +393,19 @@ fn insufficient_material(board: &Board) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase4_rep_history_clear_returns_to_inline() {
+        let mut h = RepHistory::new();
+        for i in 0..20 {
+            h.push(i);
+        }
+        assert!(matches!(h, RepHistory::Heap(_)));
+        h.clear();
+        assert!(matches!(h, RepHistory::Inline { len: 0, .. }));
+        h.push(7);
+        assert_eq!(h.as_slice(), &[7]);
+    }
 
     #[test]
     fn startpos_has_twenty_moves() {

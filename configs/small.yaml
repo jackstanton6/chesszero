@@ -1,6 +1,6 @@
-# Small transformer (~7.5 M params with smolgen + SwiGLU): recommended v1 "real run" (Phase 4).
+# Small transformer (~11.1 M params: 7.5 M trunk + 3.6 M smolgen): recommended v1 "real run" (Phase 4).
 run:
-  name: small-v1
+  name: small-v2   # small-v1 used the pre-Phase-4 network (arch_version 1)
 
 model:
   arch: transformer
@@ -10,6 +10,8 @@ model:
   ffn_dim: 512
   rel_pos_bias: true
   smolgen: true
+  smolgen_hidden: 128     # see docs/FEASIBILITY.md, "Phase 4 network"
+  smolgen_gen_size: 64
   qk_norm: true
   swiglu: true
   rms_norm: true
@@ -26,8 +28,8 @@ search:
   policy_target_pruning: true
 
 selfplay:
-  # Phase 3 measured: batch 512 (concurrent_games = 1024) already hits 99-100% GPU busy
-  # at 52-54k evals/s, giving 2x fresher on-policy games than 2048 at zero throughput cost.
+  # Measured (Phase 4 net, 128x64 smolgen): batch 512 (concurrent_games = 1024) is 100% GPU
+  # busy at ~41k evals/s (Phase 3 net: 52-54k); fresher games than 2048 at no throughput cost.
   concurrent_games: 1024
   sims_full: 400
   sims_fast: 64

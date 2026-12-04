@@ -21,6 +21,7 @@ import argparse
 import torch
 
 from chesszero.config import load_config
+from chesszero.data.format import list_generation_chunks
 
 
 def parse_range(text: str) -> list[int]:
@@ -46,7 +47,7 @@ def main() -> int:
     gens = parse_range(args.generations)
     if max(gens) > args.holdout:
         parser.error("checkpoints newer than --holdout were trained on that data")
-    chunks = sorted((run_dir / "selfplay" / f"gen_{args.holdout:05d}").glob("chunk_*.npz"))
+    chunks = list_generation_chunks(run_dir / "selfplay" / f"gen_{args.holdout:05d}")
     if not chunks:
         parser.error(f"no self-play chunks for generation {args.holdout}")
 

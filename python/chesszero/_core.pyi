@@ -49,7 +49,8 @@ class SelfPlayManager:
         with target_batch). n == 0 once a max_games manager has finished every game.
         Runs on all cores with the GIL released."""
     def set_resign(self, enabled: bool, threshold: float) -> None:
-        """Change resignation settings between generations (from the next move on)."""
+        """Change resignation settings between generations (from the next move on);
+        resets every live game's low-value streak."""
     def batch_roots(self) -> list[tuple[int, bool]]:
         """(game_index, white_to_move_at_root) per position of the current batch."""
     def apply_batch(
@@ -67,7 +68,11 @@ class PositionSearch:
     """One noise-free search per FEN, batched like SelfPlayManager (test suites, analysis)."""
 
     def __init__(
-        self, fens: list[str], sims: int, policy_softmax_temp: float = 1.0, **search: float
+        self,
+        fens: list[str],
+        sims: int,
+        policy_softmax_temp: float = 1.0,
+        **search: float | int | bool,
     ) -> None: ...
     def prepare_batch(self) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint8]]:
         """Compact batch (pieces (n, 12), meta (n, 4)); n == 0 when every search is done."""

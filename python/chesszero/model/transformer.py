@@ -45,6 +45,11 @@ def _make_norm(dim: int, rms: bool) -> nn.Module:
     return nn.RMSNorm(dim) if rms else nn.LayerNorm(dim)
 
 
+def smolgen_gen_size(cfg: ModelCfg) -> int:
+    """Per-head smolgen width (``smolgen_gen_size``, defaulting to ``smolgen_hidden``)."""
+    return cfg.smolgen_hidden if cfg.smolgen_gen_size is None else cfg.smolgen_gen_size
+
+
 def _policy_gather_index() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Index tensors that turn the (64 x 64) attention map into the 1858-entry policy.
 
@@ -124,22 +129,23 @@ class Smolgen(nn.Module):
         compress: int,
         hidden: int,
         rms_norm: bool,
+        gen_size: int | None = None,
     ) -> None:
         super().__init__()
         self.n_heads = n_heads
-        self.hidden = hidden
+        self.gen_size = hidden if gen_size is None else gen_size
         self.compress = nn.Linear(d_model, compress, bias=False)
         self.dense1 = nn.Linear(64 * compress, hidden)
         self.norm1 = _make_norm(hidden, rms_norm)
-        self.dense2 = nn.Linear(hidden, n_heads * hidden)
-        self.norm2 = _make_norm(n_heads * hidden, rms_norm)
+        self.dense2 = nn.Linear(hidden, n_heads * self.gen_size)
+        self.norm2 = _make_norm(n_heads * self.gen_size, rms_norm)
 
     def forward(self, x: torch.Tensor, shared_proj: nn.Linear) -> torch.Tensor:
         b = x.shape[0]
         h = self.compress(x).flatten(1)  # (B, 64 * compress)
         h = F.silu(self.norm1(self.dense1(h)))  # (B, hidden)
-        h = F.silu(self.norm2(self.dense2(h)))  # (B, n_heads * hidden)
-        h = h.view(b, self.n_heads, self.hidden)
+        h = F.silu(self.norm2(self.dense2(h)))  # (B, n_heads * gen_size)
+        h = h.view(b, self.n_heads, self.gen_size)
         return shared_proj(h).view(b, self.n_heads, 64, 64)
 
 
@@ -210,6 +216,7 @@ class EncoderLayer(nn.Module):
                 cfg.smolgen_compress,
                 cfg.smolgen_hidden,
                 cfg.rms_norm,
+                cfg.smolgen_gen_size,
             )
             if cfg.smolgen
             else None
@@ -248,7 +255,7 @@ class Encoder(nn.Module):
     def __init__(self, cfg: ModelCfg) -> None:
         super().__init__()
         self.smolgen_proj = (
-            nn.Linear(cfg.smolgen_hidden, 64 * 64, bias=False) if cfg.smolgen else None
+            nn.Linear(smolgen_gen_size(cfg), 64 * 64, bias=False) if cfg.smolgen else None
         )
         self.layers = nn.ModuleList(EncoderLayer(cfg) for _ in range(cfg.n_layers))
         self.register_buffer("rel_pos_idx", _rel_pos_index(), persistent=False)

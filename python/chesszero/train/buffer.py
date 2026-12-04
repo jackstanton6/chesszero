@@ -27,7 +27,7 @@ import numpy as np
 
 from chesszero.config import WindowCfg
 from chesszero.constants import POLICY_SIZE
-from chesszero.data.format import ChunkArrays, read_chunk
+from chesszero.data.format import ChunkArrays, list_generation_chunks, read_chunk
 
 
 def window_size(total_samples: int, cfg: WindowCfg) -> int:
@@ -49,7 +49,7 @@ def list_chunks(selfplay_dir: Path, up_to_generation: int) -> list[Path]:
     paths = []
     for gen_dir in sorted(Path(selfplay_dir).glob("gen_*")):
         if int(gen_dir.name.split("_")[1]) <= up_to_generation:
-            paths.extend(sorted(gen_dir.glob("chunk_*.npz")))
+            paths.extend(list_generation_chunks(gen_dir))
     return paths
 
 

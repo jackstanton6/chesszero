@@ -1,4 +1,4 @@
-# Medium transformer (~18 M params with smolgen + SwiGLU): for pushing past ~2000 if `small` saturates.
+# Medium transformer (~23.7 M params: 18.9 M trunk + 4.8 M smolgen): for pushing past ~2000 if `small` saturates.
 run:
   name: medium-v1
 
@@ -10,6 +10,8 @@ model:
   ffn_dim: 768
   rel_pos_bias: true
   smolgen: true
+  smolgen_hidden: 128     # see docs/FEASIBILITY.md, "Phase 4 network"
+  smolgen_gen_size: 64
   qk_norm: true
   swiglu: true
   rms_norm: true

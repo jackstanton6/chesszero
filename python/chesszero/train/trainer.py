@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from chesszero.config import Config, WindowCfg
-from chesszero.data.format import unpack_planes_torch
+from chesszero.data.format import list_generation_chunks, unpack_planes_torch
 from chesszero.inference import _triton_available, configure_cuda_backends
 from chesszero.metrics import MetricLogger, NullLogger
 from chesszero.model.base import ChessNet
@@ -38,7 +38,7 @@ from chesszero.train.buffer import (
     list_chunks,
     steps_for_generation,
 )
-from chesszero.train.checkpoint import load_checkpoint, save_checkpoint
+from chesszero.train.checkpoint import load_checkpoint, read_meta, save_checkpoint
 from chesszero.train.loss import chesszero_loss, chesszero_loss_tensors
 
 HOLDOUT_MAX_SAMPLES = 8192
@@ -177,11 +177,17 @@ def train_generation(
     logger: MetricLogger | None = None,
     log_every: int = 50,
     train_cache: dict[str, object] | None = None,
+    init_from: int | None = None,
 ) -> TrainResult:
     """Train checkpoint ``generation`` into checkpoint ``generation + 1``.
 
     Pass the same ``buffer`` and ``train_cache`` every generation to avoid reloading the
-    window from disk or recompiling ``torch.compile`` graphs.
+    window from disk or recompiling ``torch.compile`` graphs. ``init_from`` (another
+    generation, normally the best net) starts from that checkpoint's weights and
+    optimiser instead of ``generation``'s; see ``loop.py``, "regression rollback".
+
+    Raises ``RuntimeError`` (and saves nothing) if training left non-finite weights, so
+    a NaN never becomes a checkpoint; the loop stays at the ``train`` stage.
     """
     run_dir = Path(run_dir)
     logger = logger or NullLogger()
@@ -191,14 +197,18 @@ def train_generation(
     amp = autocast_dtype(cfg, device)
     torch.manual_seed(cfg.run.seed * 7919 + generation)
 
-    ckpt = load_checkpoint(run_dir, generation, with_train_state=True, device=device)
+    # Normally checkpoint ``generation`` is trained further. After a regression (the
+    # loop sets ``init_from`` to the best net) training restarts from that net's
+    # weights and optimiser instead, while counters come from ``generation``.
+    source = generation if init_from is None else init_from
+    ckpt = load_checkpoint(run_dir, source, with_train_state=True, device=device)
     model, train_fn = _cached_train_model(cfg, ckpt.model, device, train_cache)
-    meta = ckpt.meta
+    meta = ckpt.meta if source == generation else read_meta(run_dir, generation)
     samples_before = int(meta.get("samples_total", 0))
     step = int(meta.get("train_steps_total", 0))
 
     selfplay_dir = run_dir / "selfplay"
-    new_chunks = sorted((selfplay_dir / f"gen_{generation:05d}").glob("chunk_*.npz"))
+    new_chunks = list_generation_chunks(selfplay_dir / f"gen_{generation:05d}")
     if not new_chunks:
         raise FileNotFoundError(f"no self-play chunks for generation {generation}")
 
@@ -213,6 +223,7 @@ def train_generation(
             batch_size=min(cfg.train.batch_size, 1024),
             max_samples=HOLDOUT_MAX_SAMPLES,
             amp_dtype=amp,
+            loss_weights=_loss_weights(cfg),
         )
         for k, v in val_metrics.items():
             logger.scalar(f"val/{k}", v, generation)
@@ -267,13 +278,7 @@ def train_generation(
         with torch.autocast(device.type, dtype=amp, enabled=amp is not None):
             planes = unpack_planes_torch(batch["pieces"], batch["meta"], dtype=amp)
             out = train_fn(planes)  # type: ignore[operator]
-        loss, metrics_t = chesszero_loss_tensors(
-            out,
-            batch,
-            cfg.train.value_loss_weight,
-            cfg.train.moves_left_loss_weight,
-            cfg.train.aux_root_wdl_weight,
-        )
+        loss, metrics_t = chesszero_loss_tensors(out, batch, **_loss_weights(cfg))
         opt.zero_grad(set_to_none=True)
         if scaler.is_enabled():
             scaler.scale(loss).backward()
@@ -314,15 +319,18 @@ def train_generation(
 
     mean = {k: v / steps for k, v in sums.items()}
     train_state: dict[str, object] = {"optimizer": opt.state_dict(), "step": step}
+    _check_finite(model, ema_state, generation)
     if ema_state is not None:
-        raw_cpu = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
-        ema_cpu = {k: v.detach().float().cpu() for k, v in ema_state.items()}
+        # clone(): on CPU, .float().cpu() returns the *same* storage, and loading the EMA
+        # weights below would then overwrite the raw snapshot before it is saved.
+        raw_cpu = {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
+        ema_cpu = {k: v.detach().float().cpu().clone() for k, v in ema_state.items()}
         train_state["raw_model"] = raw_cpu
         train_state["ema_model"] = ema_cpu
         model.load_state_dict(ema_state)
 
     new_meta = {
-        "parent": generation,
+        "parent": source,
         "games_total": int(meta.get("games_total", 0)) + _count_games(new_chunks),
         "samples_total": buffer.total_samples_seen,
         "train_steps_total": step,
@@ -335,8 +343,33 @@ def train_generation(
             "batch_size": cfg.train.batch_size,
         },
     }
+    if source != generation:
+        new_meta["rolled_back_from"] = generation
     d = save_checkpoint(run_dir, generation + 1, model, new_meta, train_state)
     return TrainResult(d, steps, new_samples, len(buffer), mean, val_metrics, buffer)
+
+
+def _loss_weights(cfg: Config) -> dict[str, float]:
+    return {
+        "value_weight": cfg.train.value_loss_weight,
+        "moves_left_weight": cfg.train.moves_left_loss_weight,
+        "aux_root_wdl_weight": cfg.train.aux_root_wdl_weight,
+    }
+
+
+@torch.no_grad()
+def _check_finite(
+    model: ChessNet, ema_state: dict[str, torch.Tensor] | None, generation: int
+) -> None:
+    """Refuse to save weights containing NaN/inf (one bad step under bf16 can do it)."""
+    tensors = list(model.state_dict().values()) + list((ema_state or {}).values())
+    bad = [t for t in tensors if t.is_floating_point() and not torch.isfinite(t).all()]
+    if bad:
+        raise RuntimeError(
+            f"training generation {generation} produced non-finite weights; checkpoint "
+            f"{generation + 1} was not saved. Lower train.lr or check the data, then resume "
+            "(the loop restarts this train stage from the previous checkpoint)."
+        )
 
 
 def _count_games(chunk_paths: list[Path]) -> int:
@@ -356,6 +389,7 @@ def evaluate_on_chunks(
     batch_size: int = 512,
     max_samples: int | None = None,
     amp_dtype: torch.dtype | None = None,
+    loss_weights: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Mean loss metrics of ``model`` over samples of ``chunk_paths`` (held-out data)."""
     device = torch.device(device)
@@ -380,7 +414,7 @@ def evaluate_on_chunks(
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             planes = unpack_planes_torch(batch["pieces"], batch["meta"], dtype=amp_dtype)
             out = model(planes)
-        _, metrics = chesszero_loss(out, batch)
+        _, metrics = chesszero_loss(out, batch, **(loss_weights or {}))
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v * len(idx)
     if was_training:

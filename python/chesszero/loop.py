@@ -10,6 +10,13 @@ State lives in ``runs/<run>/state.json``::
   G + 1. A crash restarts this stage from checkpoint G.
 - **gate**: G + 1 plays B. If it is promoted (``eval.gating.should_promote``), it becomes
   the best net. Then G += 1 and the next generation starts with self-play.
+
+**Regression rollback.** A rejected candidate is normally still trained further (as in
+AlphaGo Zero: it is only *not used* for self-play). But a candidate scoring below
+``gating.regression_floor`` (45%) is worse than the net it came from, which usually means
+a bad step (an LR spike, a numerical blow-up) rather than noise. Then ``state.json`` gets
+``"train_from": B`` and the next train stage starts again from the best net's weights and
+optimiser state, so later generations do not build on the damage.
 """
 
 from __future__ import annotations
@@ -81,8 +88,12 @@ def run_dir_for(cfg: Config) -> Path:
 
 
 def search_settings(cfg: Config, *, for_match: bool = False) -> dict[str, Any]:
+    """``SelfPlayManager`` search keywords from the config. ``for_match``: the settings
+    every match (gating, ladder, ``chesszero match``) uses: no noise or forced playouts,
+    the match root FPU, and self-play's policy softmax temperature."""
     s = dataclasses.asdict(cfg.search)
     if for_match:
+        s["policy_softmax_temp"] = cfg.selfplay.policy_softmax_temp
         s["root_fpu_reduction"] = (
             cfg.search.fpu_reduction
             if cfg.gating.root_fpu_reduction is None
@@ -321,8 +332,20 @@ def run_stage(
         state = {**state, "stage": "train"}
 
     elif stage == "train":
+        train_from = state.get("train_from")
+        if train_from is not None:
+            print(
+                f"[gen {gen}] training from best net gen {train_from} (regression rollback)",
+                flush=True,
+            )
         result = train_generation(
-            cfg, run_dir, gen, buffer=cache.get("buffer"), logger=logger, train_cache=cache
+            cfg,
+            run_dir,
+            gen,
+            buffer=cache.get("buffer"),
+            logger=logger,
+            train_cache=cache,
+            init_from=train_from,
         )
         cache["buffer"] = result.buffer
         m = result.metrics
@@ -337,7 +360,7 @@ def run_stage(
             f"value {m['value_loss']:.3f}, entropy {m['policy_entropy']:.2f}{val_str} {took()}",
             flush=True,
         )
-        state = {**state, "stage": "gate"}
+        state = {k: v for k, v in state.items() if k != "train_from"} | {"stage": "gate"}
 
     elif stage == "gate":
         candidate = gen + 1
@@ -377,12 +400,23 @@ def run_stage(
                 "vs gen 0 (chained gating Elo)",
                 flush=True,
             )
+        regressed = match is not None and not promoted and match.score < cfg.gating.regression_floor
+        if regressed:
+            print(
+                f"[gen {gen}] gen {candidate} scored below the regression floor "
+                f"({100 * cfg.gating.regression_floor:.0f}%): next training restarts from "
+                f"gen {best}",
+                flush=True,
+            )
+        logger.scalar("gating/rollback", float(regressed), candidate)
         state = {
             **state,
             "generation": candidate,
             "best_generation": candidate if promoted else best,
             "stage": "selfplay",
         }
+        if regressed:
+            state["train_from"] = best
     else:
         raise ValueError(f"unknown stage {stage!r} in state.json")
 
