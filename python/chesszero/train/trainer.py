@@ -107,25 +107,66 @@ def _init_ema(model: ChessNet) -> dict[str, torch.Tensor]:
 
 @torch.no_grad()
 def _update_ema(ema: dict[str, torch.Tensor], model: ChessNet, decay: float) -> None:
+    """Fused multi-tensor EMA update (2 CUDA kernels instead of 2 per parameter)."""
     one_minus = 1.0 - decay
+    float_targets: list[torch.Tensor] = []
+    float_sources: list[torch.Tensor] = []
     for k, v in model.state_dict().items():
         target = ema[k]
         if target.is_floating_point():
-            target.mul_(decay).add_(v.detach(), alpha=one_minus)
+            float_targets.append(target)
+            float_sources.append(v.detach())
         else:
             target.copy_(v)
+    if float_targets:
+        torch._foreach_mul_(float_targets, decay)
+        torch._foreach_add_(float_targets, float_sources, alpha=one_minus)
 
 
-def _forward_model(
-    forward_fn: object,
-    batch: dict[str, torch.Tensor],
-    use_tokens: bool,
-    dtype: torch.dtype | None,
-) -> object:
-    planes = unpack_planes_torch(batch["pieces"], batch["meta"], dtype=dtype)
-    if use_tokens:
-        return forward_fn(planes.flatten(2).transpose(1, 2))  # type: ignore[operator]
-    return forward_fn(planes)  # type: ignore[operator]
+def _cached_train_model(
+    cfg: Config,
+    loaded_model: ChessNet,
+    device: torch.device,
+    train_cache: dict[str, object] | None,
+) -> tuple[ChessNet, object]:
+    """Reuse one model + compiled graph across generations so ``torch.compile`` runs once."""
+    if train_cache is None:
+        train_fn: object = loaded_model
+        if cfg.train.compile and device.type == "cuda":
+            if _triton_available():
+                train_fn = torch.compile(loaded_model)
+            else:
+                warnings.warn(
+                    "train.compile=True needs Triton; running training in eager mode",
+                    stacklevel=3,
+                )
+        return loaded_model, train_fn
+
+    import dataclasses
+
+    key = (
+        repr(dataclasses.asdict(cfg.model)),
+        str(device),
+        cfg.train.compile,
+        cfg.train.precision,
+    )
+    cached = train_cache.get("train_model")
+    if cached is not None and cached[0] == key:  # type: ignore[index]
+        model, train_fn = cached[1], cached[2]  # type: ignore[index]
+        model.load_state_dict(loaded_model.state_dict())
+        return model, train_fn
+
+    train_fn = loaded_model
+    if cfg.train.compile and device.type == "cuda":
+        if _triton_available():
+            train_fn = torch.compile(loaded_model)
+        else:
+            warnings.warn(
+                "train.compile=True needs Triton; running training in eager mode",
+                stacklevel=3,
+            )
+    train_cache["train_model"] = (key, loaded_model, train_fn)
+    return loaded_model, train_fn
 
 
 def train_generation(
@@ -135,11 +176,12 @@ def train_generation(
     buffer: ReplayBuffer | None = None,
     logger: MetricLogger | None = None,
     log_every: int = 50,
+    train_cache: dict[str, object] | None = None,
 ) -> TrainResult:
     """Train checkpoint ``generation`` into checkpoint ``generation + 1``.
 
-    Pass the same ``buffer`` every generation to avoid reloading the window from disk;
-    a fresh or stale one is rebuilt automatically.
+    Pass the same ``buffer`` and ``train_cache`` every generation to avoid reloading the
+    window from disk or recompiling ``torch.compile`` graphs.
     """
     run_dir = Path(run_dir)
     logger = logger or NullLogger()
@@ -150,9 +192,30 @@ def train_generation(
     torch.manual_seed(cfg.run.seed * 7919 + generation)
 
     ckpt = load_checkpoint(run_dir, generation, with_train_state=True, device=device)
-    model, meta = ckpt.model, ckpt.meta
+    model, train_fn = _cached_train_model(cfg, ckpt.model, device, train_cache)
+    meta = ckpt.meta
     samples_before = int(meta.get("samples_total", 0))
     step = int(meta.get("train_steps_total", 0))
+
+    selfplay_dir = run_dir / "selfplay"
+    new_chunks = sorted((selfplay_dir / f"gen_{generation:05d}").glob("chunk_*.npz"))
+    if not new_chunks:
+        raise FileNotFoundError(f"no self-play chunks for generation {generation}")
+
+    # Pre-train held-out validation on the newest chunks *before* training on them.
+    # At this point ``model`` holds the checkpoint's inference weights (EMA if enabled).
+    val_metrics: dict[str, float] = {}
+    if cfg.train.eval_holdout:
+        val_metrics = evaluate_on_chunks(
+            model,
+            new_chunks,
+            device,
+            batch_size=min(cfg.train.batch_size, 1024),
+            max_samples=HOLDOUT_MAX_SAMPLES,
+            amp_dtype=amp,
+        )
+        for k, v in val_metrics.items():
+            logger.scalar(f"val/{k}", v, generation)
 
     # When EMA is active, model.safetensors holds the EMA weights while train_state.pt
     # holds the raw training weights so gradient updates continue smoothly without drift.
@@ -165,40 +228,6 @@ def train_generation(
             ema_state = {k: v.to(device) for k, v in ckpt.train_state["ema_model"].items()}
         else:
             ema_state = _init_ema(model)
-
-    selfplay_dir = run_dir / "selfplay"
-    new_chunks = sorted((selfplay_dir / f"gen_{generation:05d}").glob("chunk_*.npz"))
-    if not new_chunks:
-        raise FileNotFoundError(f"no self-play chunks for generation {generation}")
-
-    # Pre-train held-out validation on the newest chunks *before* training on them.
-    val_metrics: dict[str, float] = {}
-    if cfg.train.eval_holdout:
-        # Evaluate the inference weights (EMA if present, else current model).
-        eval_model = ckpt.model
-        if ema_state is not None:
-            saved_raw = _init_ema(model)
-            model.load_state_dict(ema_state)
-            val_metrics = evaluate_on_chunks(
-                model,
-                new_chunks,
-                device,
-                batch_size=min(cfg.train.batch_size, 1024),
-                max_samples=HOLDOUT_MAX_SAMPLES,
-                amp_dtype=amp,
-            )
-            model.load_state_dict(saved_raw)
-        else:
-            val_metrics = evaluate_on_chunks(
-                eval_model,
-                new_chunks,
-                device,
-                batch_size=min(cfg.train.batch_size, 1024),
-                max_samples=HOLDOUT_MAX_SAMPLES,
-                amp_dtype=amp,
-            )
-        for k, v in val_metrics.items():
-            logger.scalar(f"val/{k}", v, generation)
 
     effective_q_mix = (
         cfg.train.value_q_mix if generation >= cfg.train.value_q_mix_from_generation else 0.0
@@ -221,16 +250,6 @@ def train_generation(
             group["betas"] = (0.9, cfg.train.adam_beta2)
 
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp == torch.float16))
-
-    train_fn: object = model
-    if cfg.train.compile and device.type == "cuda":
-        if _triton_available():
-            train_fn = torch.compile(model)
-        else:
-            warnings.warn(
-                "train.compile=True needs Triton; running training in eager mode",
-                stacklevel=2,
-            )
 
     steps = steps_for_generation(new_samples, cfg.train.batch_size, cfg.train.target_sample_reuse)
     model.train()

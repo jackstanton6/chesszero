@@ -113,8 +113,8 @@ class Smolgen(nn.Module):
     """Leela-style dynamic attention bias generator (BT2+).
 
     Compresses all 64 square tokens into a global board summary and projects it into a
-    ``(B, n_heads, 64, 64)`` attention bias via a weight matrix shared across layers, so
-    attention can represent blocked rays, pins and x-rays conditioned on the full board.
+    ``(B, n_heads, 64, 64)`` attention bias via a weight matrix owned once by
+    :class:`Encoder` (so ``safetensors`` never sees duplicated/tied tensors).
     """
 
     def __init__(
@@ -124,7 +124,6 @@ class Smolgen(nn.Module):
         compress: int,
         hidden: int,
         rms_norm: bool,
-        shared_proj: nn.Linear,
     ) -> None:
         super().__init__()
         self.n_heads = n_heads
@@ -134,15 +133,14 @@ class Smolgen(nn.Module):
         self.norm1 = _make_norm(hidden, rms_norm)
         self.dense2 = nn.Linear(hidden, n_heads * hidden)
         self.norm2 = _make_norm(n_heads * hidden, rms_norm)
-        self.shared_proj = shared_proj
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, shared_proj: nn.Linear) -> torch.Tensor:
         b = x.shape[0]
         h = self.compress(x).flatten(1)  # (B, 64 * compress)
         h = F.silu(self.norm1(self.dense1(h)))  # (B, hidden)
         h = F.silu(self.norm2(self.dense2(h)))  # (B, n_heads * hidden)
         h = h.view(b, self.n_heads, self.hidden)
-        return self.shared_proj(h).view(b, self.n_heads, 64, 64)
+        return shared_proj(h).view(b, self.n_heads, 64, 64)
 
 
 class SelfAttention(nn.Module):
@@ -174,7 +172,12 @@ class SelfAttention(nn.Module):
         self.rel_pos_table = nn.Parameter(torch.zeros(n_heads, 15 * 15)) if rel_pos_bias else None
         self.smolgen = smolgen
 
-    def forward(self, x: torch.Tensor, rel_pos_idx: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rel_pos_idx: torch.Tensor,
+        smolgen_proj: nn.Linear | None = None,
+    ) -> torch.Tensor:
         b, t, d = x.shape
         qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias)
         q, k, v = qkv.view(b, t, 3, self.n_heads, self.d_head).permute(2, 0, 3, 1, 4)
@@ -185,8 +188,8 @@ class SelfAttention(nn.Module):
         bias: torch.Tensor | None = None
         if self.rel_pos_table is not None:
             bias = self.rel_pos_table[:, rel_pos_idx].unsqueeze(0)  # (1, H, 64, 64)
-        if self.smolgen is not None:
-            sg = self.smolgen(x)
+        if self.smolgen is not None and smolgen_proj is not None:
+            sg = self.smolgen(x, smolgen_proj)
             bias = sg if bias is None else bias + sg
         if bias is not None and bias.dtype != q.dtype:
             bias = bias.to(q.dtype)
@@ -198,11 +201,7 @@ class SelfAttention(nn.Module):
 class EncoderLayer(nn.Module):
     """Pre-norm transformer block with optional SwiGLU, QK-Norm, 2D relative bias, and smolgen."""
 
-    def __init__(
-        self,
-        cfg: ModelCfg,
-        smolgen_proj: nn.Linear | None = None,
-    ) -> None:
+    def __init__(self, cfg: ModelCfg) -> None:
         super().__init__()
         smolgen = (
             Smolgen(
@@ -211,9 +210,8 @@ class EncoderLayer(nn.Module):
                 cfg.smolgen_compress,
                 cfg.smolgen_hidden,
                 cfg.rms_norm,
-                smolgen_proj,
             )
-            if (cfg.smolgen and smolgen_proj is not None)
+            if cfg.smolgen
             else None
         )
         self.self_attn = SelfAttention(
@@ -230,8 +228,13 @@ class EncoderLayer(nn.Module):
         self.norm1 = _make_norm(cfg.d_model, cfg.rms_norm)
         self.norm2 = _make_norm(cfg.d_model, cfg.rms_norm)
 
-    def forward(self, x: torch.Tensor, rel_pos_idx: torch.Tensor) -> torch.Tensor:
-        x = x + self.self_attn(self.norm1(x), rel_pos_idx)
+    def forward(
+        self,
+        x: torch.Tensor,
+        rel_pos_idx: torch.Tensor,
+        smolgen_proj: nn.Linear | None = None,
+    ) -> torch.Tensor:
+        x = x + self.self_attn(self.norm1(x), rel_pos_idx, smolgen_proj)
         h = self.linear1(self.norm2(x))
         if self.swiglu:
             gate, up = h.chunk(2, dim=-1)
@@ -244,15 +247,15 @@ class EncoderLayer(nn.Module):
 class Encoder(nn.Module):
     def __init__(self, cfg: ModelCfg) -> None:
         super().__init__()
-        smolgen_proj = nn.Linear(cfg.smolgen_hidden, 64 * 64, bias=False) if cfg.smolgen else None
-        self.layers = nn.ModuleList(
-            EncoderLayer(cfg, smolgen_proj=smolgen_proj) for _ in range(cfg.n_layers)
+        self.smolgen_proj = (
+            nn.Linear(cfg.smolgen_hidden, 64 * 64, bias=False) if cfg.smolgen else None
         )
+        self.layers = nn.ModuleList(EncoderLayer(cfg) for _ in range(cfg.n_layers))
         self.register_buffer("rel_pos_idx", _rel_pos_index(), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
-            x = layer(x, self.rel_pos_idx)
+            x = layer(x, self.rel_pos_idx, self.smolgen_proj)
         return x
 
 

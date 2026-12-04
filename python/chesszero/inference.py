@@ -30,7 +30,7 @@ import torch
 from torch import nn
 
 from chesszero.constants import NUM_PLANES, POLICY_SIZE
-from chesszero.data.format import _FLAG_PLANES
+from chesszero.data.format import _BLACK_TO_MOVE_BIT, _CONTIGUOUS_FLAG_BITS
 from chesszero.model.base import ChessNet, NetOutput
 
 BUCKET = 256
@@ -62,27 +62,26 @@ class _CompactModel(nn.Module):
         self.register_buffer("shifts", torch.arange(64, dtype=torch.int64), persistent=False)
         self.register_buffer(
             "flag_bits",
-            torch.tensor([b for _, b in _FLAG_PLANES], dtype=torch.int64),
-            persistent=False,
-        )
-        self.register_buffer(
-            "flag_planes",
-            torch.tensor([p for p, _ in _FLAG_PLANES], dtype=torch.int64),
+            torch.tensor(_CONTIGUOUS_FLAG_BITS, dtype=torch.int64),
             persistent=False,
         )
 
     def _unpack(self, pieces: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
         n = pieces.shape[0]
-        planes = torch.zeros((n, NUM_PLANES, 64), dtype=self.dtype, device=pieces.device)
-        planes[:, :12] = ((pieces.unsqueeze(-1) >> self.shifts) & 1).to(self.dtype)
+        piece_planes = ((pieces.unsqueeze(-1) >> self.shifts) & 1).to(self.dtype)
         flags = meta[:, 0].to(torch.int64)
-        set_ = ((flags[:, None] & self.flag_bits) != 0).to(self.dtype)
-        planes[:, self.flag_planes] = set_[:, :, None].expand(-1, -1, 64)
-        ep = meta[:, 1].to(torch.int64)
-        planes[:, 18] = (self.shifts[None, :] == ep[:, None]).to(self.dtype)
-        planes[:, 19] = (meta[:, 2].to(self.dtype) * (1.0 / 100.0))[:, None]
-        planes[:, 21] = 1
-        return planes
+        flag_planes = (
+            ((flags[:, None] & self.flag_bits) != 0).to(self.dtype)[:, :, None].expand(n, 6, 64)
+        )
+        ep = (
+            (self.shifts[None, :] == meta[:, 1].to(torch.int64)[:, None])
+            .to(self.dtype)
+            .unsqueeze(1)
+        )
+        rule50 = (meta[:, 2].to(self.dtype) * (1.0 / 100.0))[:, None, None].expand(n, 1, 64)
+        btm = ((flags & _BLACK_TO_MOVE_BIT) != 0).to(self.dtype)[:, None, None].expand(n, 1, 64)
+        ones = torch.ones((n, 1, 64), dtype=self.dtype, device=pieces.device)
+        return torch.cat([piece_planes, flag_planes, ep, rule50, btm, ones], dim=1)
 
     def forward(self, pieces: torch.Tensor, meta: torch.Tensor) -> NetOutput:
         planes = self._unpack(pieces, meta)

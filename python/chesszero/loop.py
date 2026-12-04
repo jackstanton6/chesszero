@@ -321,7 +321,9 @@ def run_stage(
         state = {**state, "stage": "train"}
 
     elif stage == "train":
-        result = train_generation(cfg, run_dir, gen, buffer=cache.get("buffer"), logger=logger)
+        result = train_generation(
+            cfg, run_dir, gen, buffer=cache.get("buffer"), logger=logger, train_cache=cache
+        )
         cache["buffer"] = result.buffer
         m = result.metrics
         val_str = ""

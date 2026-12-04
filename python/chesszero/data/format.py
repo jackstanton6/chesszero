@@ -168,6 +168,10 @@ _FLAG_PLANES = [
 ]
 
 
+# Contiguous flag bits for planes 12..18: REP_1, REP_2, US_OO, US_OOO, THEM_OO, THEM_OOO.
+_CONTIGUOUS_FLAG_BITS = [1 << 5, 1 << 6, 1 << 0, 1 << 1, 1 << 2, 1 << 3]
+_BLACK_TO_MOVE_BIT = 1 << 4
+
 _UNPACK_CACHE: dict[object, tuple] = {}
 
 
@@ -178,9 +182,8 @@ def _unpack_constants(device):  # noqa: ANN001, ANN202
     cached = _UNPACK_CACHE.get(device)
     if cached is None:
         shifts = torch.arange(64, device=device, dtype=torch.int64)
-        flag_bits = torch.tensor([b for _, b in _FLAG_PLANES], device=device, dtype=torch.int64)
-        flag_planes = torch.tensor([p for p, _ in _FLAG_PLANES], device=device, dtype=torch.int64)
-        cached = (shifts, flag_bits, flag_planes)
+        flag_bits = torch.tensor(_CONTIGUOUS_FLAG_BITS, device=device, dtype=torch.int64)
+        cached = (shifts, flag_bits)
         _UNPACK_CACHE[device] = cached
     return cached
 
@@ -190,26 +193,22 @@ def unpack_planes_torch(pieces, meta, dtype=None):  # noqa: ANN001, ANN201 (torc
     reinterpreted), ``meta`` uint8 ``(N, 4)``, both torch tensors on any device. Returns
     ``(N, 22, 8, 8)`` in ``dtype`` (default float32) on the same device.
 
-    Sending this compact form (100 bytes per position) instead of float planes (5.6 kB)
-    cuts host-to-GPU traffic by 56x and spares the CPU from filling planes. Constant index
-    and bit-mask tensors are cached per device so no pageable host-to-device copy occurs
-    during inference or training.
+    Uses pure contiguous ``torch.cat`` (zero scatter/``index_put_`` ops and zero per-call
+    H2D copies) so ``torch.compile`` fuses unpacking cleanly into a single kernel.
     """
     import torch
 
     dtype = dtype or torch.float32
     n, device = pieces.shape[0], pieces.device
-    shifts, flag_bits, flag_planes = _unpack_constants(device)
-    planes = torch.zeros((n, NUM_PLANES, 64), dtype=dtype, device=device)
-    planes[:, :12] = ((pieces.unsqueeze(-1) >> shifts) & 1).to(dtype)
-
+    shifts, flag_bits = _unpack_constants(device)
+    piece_planes = ((pieces.unsqueeze(-1) >> shifts) & 1).to(dtype)  # (N, 12, 64)
     flags = meta[:, 0].to(torch.int64)
-    set_ = ((flags[:, None] & flag_bits) != 0).to(dtype)  # (N, 7)
-    planes[:, flag_planes] = set_[:, :, None].expand(-1, -1, 64)
-    ep = meta[:, 1].to(torch.int64)  # 255 = none never equals a square
-    planes[:, 18] = (shifts[None, :] == ep[:, None]).to(dtype)
-    planes[:, 19] = (meta[:, 2].to(dtype) * (1.0 / 100.0))[:, None]
-    planes[:, 21] = 1
+    flag_planes = ((flags[:, None] & flag_bits) != 0).to(dtype)[:, :, None].expand(n, 6, 64)
+    ep = (shifts[None, :] == meta[:, 1].to(torch.int64)[:, None]).to(dtype).unsqueeze(1)
+    rule50 = (meta[:, 2].to(dtype) * (1.0 / 100.0))[:, None, None].expand(n, 1, 64)
+    btm = ((flags & _BLACK_TO_MOVE_BIT) != 0).to(dtype)[:, None, None].expand(n, 1, 64)
+    ones = torch.ones((n, 1, 64), dtype=dtype, device=device)
+    planes = torch.cat([piece_planes, flag_planes, ep, rule50, btm, ones], dim=1)
     return planes.view(n, NUM_PLANES, 8, 8)
 
 

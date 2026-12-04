@@ -24,6 +24,7 @@ import torch
 
 from chesszero.config import Config
 from chesszero.eval.match import play_match
+from chesszero.inference import PIPELINE_DEPTH, InferenceNet
 from chesszero.selfplay.driver import inference_dtype
 from chesszero.train.checkpoint import load_checkpoint, load_metas
 
@@ -181,6 +182,13 @@ def run_ladder(cfg: Config, run_dir: Path) -> dict[str, Any]:
         "max_leaves_per_tree": cfg.search.max_leaves_per_tree,
     }
 
+    # Build one reusable compiled pair of InferenceNets across all ladder matches.
+    pair_step = 2 * PIPELINE_DEPTH
+    pair_games = -(-cfg.ladder.games_per_pair // pair_step) * pair_step
+    in_flight = -(-cfg.selfplay.concurrent_games // PIPELINE_DEPTH)
+    max_batch = in_flight + min(in_flight, pair_games // PIPELINE_DEPTH)
+    nets: tuple[InferenceNet, InferenceNet] | None = None
+
     rated_so_far: list[int] = [entrants[0]]
     for entrant in entrants[1:]:
         opponents = select_opponents(entrant, rated_so_far, cfg.ladder.opponents_per_entrant)
@@ -190,6 +198,25 @@ def run_ladder(cfg: Config, run_dir: Path) -> dict[str, Any]:
             if pair in played:
                 continue
             model_b = load_checkpoint(run_dir, opp, device=device).model
+            if nets is None:
+                nets = (
+                    InferenceNet(
+                        model_a,
+                        device,
+                        dtype,
+                        max_batch=max_batch,
+                        compile=cfg.selfplay.compile_inference,
+                        fp8=cfg.selfplay.fp8_inference,
+                    ),
+                    InferenceNet(
+                        model_b,
+                        device,
+                        dtype,
+                        max_batch=max_batch,
+                        compile=cfg.selfplay.compile_inference,
+                        fp8=cfg.selfplay.fp8_inference,
+                    ),
+                )
             pair_pgn = ladder_dir / f"pair_{entrant:05d}_vs_{opp:05d}.pgn"
             res = play_match(
                 model_a,
@@ -208,6 +235,7 @@ def run_ladder(cfg: Config, run_dir: Path) -> dict[str, Any]:
                 pgn_path=pair_pgn,
                 name_a=player_name(entrant),
                 name_b=player_name(opp),
+                nets=nets,
             )
             with open(pgn_path, "a", encoding="utf-8") as out:
                 out.write(pair_pgn.read_text(encoding="utf-8"))

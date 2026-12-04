@@ -288,3 +288,43 @@ def test_ladder_helpers(tmp_path) -> None:  # noqa: ANN001
     assert [e["generation"] for e in payload["entries"]] == [0, 5]
     assert payload["entries"][1]["elo"] == 120.5
     assert payload["entries"][1]["games_seen"] == 5000
+
+
+def test_smolgen_checkpoint_round_trip(tmp_path) -> None:  # noqa: ANN001
+    torch = pytest.importorskip("torch")
+    from chesszero.config import ModelCfg
+    from chesszero.model import build_model
+    from chesszero.train.checkpoint import load_checkpoint, save_checkpoint
+
+    cfg = ModelCfg(
+        d_model=32,
+        n_layers=3,
+        n_heads=4,
+        ffn_dim=64,
+        smolgen=True,
+        smolgen_compress=8,
+        smolgen_hidden=16,
+        value_hidden=16,
+    )
+    torch.manual_seed(0)
+    model = build_model(cfg)
+    save_checkpoint(tmp_path, 0, model, {"samples_total": 0})
+    loaded = load_checkpoint(tmp_path, 0).model.eval()
+    x = torch.rand(2, 22, 8, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(x).policy, model.eval()(x).policy)
+
+
+def test_session_reuses_inference_net_on_early_gen_transition(tmp_path) -> None:  # noqa: ANN001
+    from chesszero.selfplay.driver import run_selfplay_generation
+
+    cfg = _cfg(4)
+    cfg.selfplay.early_generations = 1
+    cfg.selfplay.early_games_per_generation = 4
+    cfg.selfplay.early_sims_full = 4
+    cfg.selfplay.early_sims_fast = 4
+    model = _model()
+    s0 = run_selfplay_generation(cfg, 0, model, tmp_path)
+    s1 = run_selfplay_generation(cfg, 1, model, tmp_path, session=s0.session)
+    assert s1.session is not s0.session  # managers rebuilt for new sims_full
+    assert s1.session.net is s0.session.net  # compiled InferenceNet reused without recompile

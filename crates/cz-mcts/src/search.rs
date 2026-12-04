@@ -416,9 +416,11 @@ impl<G: Game> Search<G> {
                 .collect();
         }
 
-        // Find the most-visited child c* (ties broken by prior).
+        // Find the most-visited eligible child c* (ties broken by prior; skip Proven::Loss
+        // whenever a non-loss move exists).
         let best_id = *child_ids
             .iter()
+            .filter(|&&c| !(has_non_loss && self.tree.nodes[c as usize].proven == Proven::Loss))
             .max_by(|&&a, &&b| {
                 let (na, nb) = (&self.tree.nodes[a as usize], &self.tree.nodes[b as usize]);
                 na.visits
@@ -436,6 +438,10 @@ impl<G: Game> Search<G> {
         let mut pruned: Vec<u32> = Vec::with_capacity(child_ids.len());
         for &cid in &child_ids {
             let c = &self.tree.nodes[cid as usize];
+            if has_non_loss && c.proven == Proven::Loss {
+                pruned.push(0);
+                continue;
+            }
             if cid == best_id || c.visits == 0 {
                 pruned.push(c.visits);
                 continue;
@@ -869,6 +875,13 @@ mod tests {
         assert!((sum - 1.0).abs() < 1e-5);
         // Pruning must shift probability mass toward the genuinely strong move 0.
         assert!(target[0].1 > 160.0 / 200.0);
+
+        // A Proven::Loss child with high raw visits must be zeroed out even under pruning.
+        search.tree.nodes[ids[0] as usize].proven = Proven::Loss;
+        let target_after = search.root_policy_target();
+        assert_eq!(target_after[0].1, 0.0);
+        let sum_after: f32 = target_after.iter().map(|&(_, p)| p).sum();
+        assert!((sum_after - 1.0).abs() < 1e-5);
     }
 
     #[test]

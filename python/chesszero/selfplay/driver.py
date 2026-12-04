@@ -327,19 +327,30 @@ class SelfPlaySession:
     """
 
     def __init__(
-        self, cfg: Config, model: ChessNet, seed: int, generation: int | None = None
+        self,
+        cfg: Config,
+        model: ChessNet,
+        seed: int,
+        generation: int | None = None,
+        *,
+        reuse_net: InferenceNet | None = None,
     ) -> None:
         self.key = self._key(cfg, generation)
+        self.net_key = self._net_key(cfg)
         device = torch.device(cfg.run.device)
         per_manager = max(1, math.ceil(cfg.selfplay.concurrent_games / PIPELINE_DEPTH))
-        self.net = InferenceNet(
-            model,
-            device,
-            inference_dtype(cfg, device),
-            max_batch=per_manager,
-            compile=cfg.selfplay.compile_inference,
-            fp8=cfg.selfplay.fp8_inference,
-        )
+        if reuse_net is not None:
+            reuse_net.load_weights(model)
+            self.net = reuse_net
+        else:
+            self.net = InferenceNet(
+                model,
+                device,
+                inference_dtype(cfg, device),
+                max_batch=per_manager,
+                compile=cfg.selfplay.compile_inference,
+                fp8=cfg.selfplay.fp8_inference,
+            )
         settings = manager_settings(cfg, generation)
         settings["concurrent_games"] = per_manager
         self.managers = [
@@ -347,6 +358,18 @@ class SelfPlaySession:
             for j in range(PIPELINE_DEPTH)
         ]
         self.carry: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _net_key(cfg: Config) -> tuple:
+        per_manager = max(1, math.ceil(cfg.selfplay.concurrent_games / PIPELINE_DEPTH))
+        return (
+            repr(dataclasses.asdict(cfg.model)),
+            per_manager,
+            cfg.selfplay.compile_inference,
+            cfg.selfplay.fp8_inference,
+            cfg.run.device,
+            cfg.train.precision,
+        )
 
     @staticmethod
     def _key(cfg: Config, generation: int | None = None) -> tuple:
@@ -364,6 +387,9 @@ class SelfPlaySession:
 
     def compatible(self, cfg: Config, generation: int | None = None) -> bool:
         return self._key(cfg, generation) == self.key
+
+    def net_compatible(self, cfg: Config) -> bool:
+        return self._net_key(cfg) == self.net_key
 
 
 def run_selfplay_generation(
@@ -397,7 +423,10 @@ def run_selfplay_generation(
         return stats
 
     if session is None or not session.compatible(cfg, generation):
-        session = SelfPlaySession(cfg, model, selfplay_seed(cfg, generation, done), generation)
+        reuse_net = session.net if (session is not None and session.net_compatible(cfg)) else None
+        session = SelfPlaySession(
+            cfg, model, selfplay_seed(cfg, generation, done), generation, reuse_net=reuse_net
+        )
     else:
         session.net.load_weights(model)
     resign_on = generation >= cfg.selfplay.resign.enabled_from_generation
