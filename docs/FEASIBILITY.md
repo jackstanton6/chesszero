@@ -132,6 +132,15 @@ limit on 16 GB:** at batch 1024 the 384 × 12 trainer alone reserves 13.2 GiB, t
 the loop's cached self-play and gating nets, so `train.micro_batches: 2` (gradient
 accumulation, the identical update) is on for `medium`.
 
+**`large` on a Colab A100 80 GB (2026-12-05, not yet measured).** `configs/large.yaml` is
+768 × 15, 24 heads of 32, smolgen 256 × 64: 105.8 M params, 3.6× `medium`. It runs through
+`notebooks/colab_a100.ipynb`, which clones the repo, builds the Rust core, mirrors the run to
+Google Drive and resumes after a disconnect. *(est.)* If evals/s scale with work per position,
+it would reach ~4k evals/s on the 5070 Ti; the A100 has ~2.2× its memory bandwidth, so roughly
+medium's games/h is the hope, not a measurement. 80 GB lets it train at batch 1024 without
+micro-batches (~35 GiB estimated) and run 1024-position self-play batches. Record the
+notebook's benchmark cell here before trusting any games/h figure.
+
 **Inference compile mode (2026-12-05).** `max-autotune-no-cudagraphs` (`inference.COMPILE_MODE`)
 lifts 400 × 14 from 13.7k to 15.7–15.9k evals/s at batch 512 (+14–16%, identical logits):
 autotuning picks faster matrix-multiply kernels for the 400/800-wide layers. It costs ~2 min

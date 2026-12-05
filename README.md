@@ -134,6 +134,7 @@ python scripts/elo_progress.py --config configs/small.yaml                # (Pha
 #   gh release download sf_19 -R official-stockfish/Stockfish -p "stockfish-windows-x86-64-universal.zip"
 chesszero anchor --config configs/small.yaml --generation 16              # (Phase 4) Elo on Stockfish's scale
 chesszero loop --config configs/medium.yaml                               # (Phase 4) 400x14 net, anchors every 5 gens
+# notebooks/colab_a100.ipynb: configs/large.yaml (768x15, 106 M params) on a Colab A100 80 GB
 
 # 5. The desktop app (Phase 5): export generations to ONNX, then run it (needs Node.js)
 uv pip install -e ".[export]"

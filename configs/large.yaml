@@ -1,0 +1,98 @@
+# Large transformer for one A100 80 GB (Colab, notebooks/colab_a100.ipynb): 768 x 15,
+# 24 heads of 32, 105.8 M params (3.6x medium's 29.0 M), trained from scratch.
+# Leela's BT-class width. Not yet measured on the A100: run the notebook's benchmark cell
+# first and record evals/s and games/h in docs/FEASIBILITY.md.
+#   chesszero loop --config configs/large.yaml
+run:
+  name: large768-v1
+
+model:
+  arch: transformer
+  d_model: 768
+  n_layers: 15
+  n_heads: 24          # head size 32: a multiple of 8, so the fast attention kernels apply
+  ffn_dim: 1536
+  rel_pos_bias: true
+  smolgen: true
+  smolgen_hidden: 256  # Leela's size for big nets; small next to the encoder
+  smolgen_gen_size: 64
+  qk_norm: true
+  swiglu: true
+  rms_norm: true
+  input_mlp: true
+  policy_head_dim: 128
+  value_hidden: 128
+  moves_left_head: true
+  aux_root_wdl_head: true
+
+search:
+  dynamic_fpu: true
+  dynamic_dirichlet_alpha: true
+  forced_playout_k: 2.0
+  policy_target_pruning: true
+
+selfplay:
+  # Batch 1024 per manager (the largest of inference.BUCKETS): an A100 needs bigger batches
+  # than the 5070 Ti to stay busy, and this net is ~3.6x the work per position.
+  concurrent_games: 2048
+  sims_full: 400
+  sims_fast: 64
+  p_full: 0.25
+  temperature: 1.0
+  temperature_end: 0.25
+  temperature_plies: 30
+  temperature_q_cutoff: 0.15
+  random_opening_plies: 4
+  max_plies: 450
+  games_per_generation: 3000
+  early_generations: 5
+  early_games_per_generation: 1500
+  early_sims_full: 200
+  early_sims_fast: 40
+  resign:
+    enabled_from_generation: 10
+    threshold: -0.9
+    disabled_fraction: 0.1
+
+train:
+  batch_size: 1024
+  # Estimated ~35 GiB peak at batch 1024 (medium's 8.1 GiB with 2 micro-batches scaled by
+  # 2x micro-batch and ~2.1x width x depth): fits in 80 GB in one pass.
+  micro_batches: 1
+  lr: 0.0002          # bigger net: lower again than medium's 0.0003
+  adam_beta2: 0.98
+  warmup_steps: 2000
+  ema_decay: 0.995
+  target_sample_reuse: 4.0
+  value_q_mix: 0.25
+  value_q_mix_from_generation: 10
+  aux_root_wdl_weight: 0.25
+  precision: bf16
+  compile: true
+  prefetch: true
+  eval_holdout: true
+
+gating:
+  mode: gate
+  latest_from_generation: 10
+  threshold: 0.55
+  games: 200
+  sims: 200
+  round_games: 100
+  max_leaves_per_tree: 32
+
+ladder:
+  every_n_generations: 5
+  games_per_pair: 100
+  sims: 200
+  anchor:
+    enabled: true
+    # Linux build; the notebook downloads it into the gitignored tools/stockfish/.
+    # If it is missing the anchor is skipped with a message, and training goes on.
+    engine_path: tools/stockfish/stockfish-linux-x86-64-universal
+    every_n_generations: 5
+    games: 200
+    round_games: 100
+    start_elo: 1320
+    our_nodes: 800
+    their_movetime_ms: 100
